@@ -1139,3 +1139,34 @@ class TestTraceBackendJacobian:
         x = Tracer(g, (self.N, 1), g.input("x", (self.N, 1)))
         with pytest.raises(ShapeMismatchError, match="1-D"):
             bk.jacobian(lambda v: v, x)
+
+
+class TestConv1dContract:
+    """``samples`` is a shared-filter sample axis, not ONNX's per-group filters.
+
+    The trap this guards: a reader takes ``samples`` for torch's ``groups`` and
+    hands the op a per-group weight ``(C_out, cin_s*K)``. The two layouts are
+    both valid 2-D matrices, so the shape alone cannot tell them apart — the
+    declared output shape is the second witness, and a disagreement is refused
+    instead of silently returning a differently grouped tensor.
+    """
+
+    def test_per_group_weight_is_refused(self):
+        g = Graph()
+        x = g.input("x", (2, 6))
+        w = g.const(np.ones((2, 2)))  # ONNX intent: C_out=2 rows, cin_s=1, K=2
+        b = g.const(np.zeros(2))
+        # declared from ONNX intent: 2 output channels, not samples*rows = 4
+        g.output("y", g.emit("conv1d", [x, w, b], (2, 5), samples=2))
+        with pytest.raises(ValueError, match="runs ONE filter"):
+            interpret(g, {"x": np.ones((2, 6))})
+
+    def test_shared_filter_is_one_kernel_for_every_sample(self):
+        g = Graph()
+        x = g.input("x", (2, 4))
+        w = g.const(np.array([[1.0, -1.0]]))  # (cout_s=1, cin_s*K=2), shared
+        b = g.const(np.zeros(1))
+        g.output("y", g.emit("conv1d", [x, w, b], (2, 3), samples=2))
+        # identical signals must give identical rows: one filter, two samples
+        out = interpret(g, {"x": np.array([[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]])})["y"]
+        np.testing.assert_allclose(out, np.array([[-1.0, -1.0, -1.0], [-1.0, -1.0, -1.0]]))
