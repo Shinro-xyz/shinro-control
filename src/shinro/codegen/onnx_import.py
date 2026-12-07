@@ -25,6 +25,10 @@ Supported ONNX surface — everything else raises ``NotImplementedError``:
 - ``Gemm`` (``alpha`` / ``beta`` / ``transB``; ``transA=1`` is rejected) —
   lowered to the fused ``gemm`` op: one node does the contraction, the
   alpha/beta scales, the transposed-weight read, and the bias add
+- ``Conv`` (1-D only: a ``(N, C_in, 1, L)`` activation with a
+  ``(C_out, C_in, 1, K)`` weight, ``group=1``, symmetric width padding,
+  ``auto_pad="NOTSET"``) — lowered to the fused ``conv1d`` op, one node doing
+  the windowing, the cross-correlation and the bias add
 - ``MatMul``
 - ``Add`` / ``Mul`` / ``Sub`` / ``Div`` / ``Pow`` and the unary ``Neg`` /
   ``Abs`` / ``Exp`` — elementwise, routed to the matching VM op
@@ -101,7 +105,7 @@ _OBS_KEYS = frozenset({"input_name", "state_keys", "normalize", "obs_mean", "obs
 #: ONNX ops the importer can translate. Everything else is rejected loudly.
 _SUPPORTED_OPS = frozenset(
     {
-        "Gemm", "MatMul", "Add", "Mul", "Sub", "Div", "Pow",
+        "Gemm", "Conv", "MatMul", "Add", "Mul", "Sub", "Div", "Pow",
         "Relu", "Tanh", "Sigmoid", "Elu", "LeakyRelu", "Gelu", "Softmax", "LayerNormalization",
         "Neg", "Abs", "Exp", "Sqrt", "Log", "Mod",
         "Clip", "Constant", "Identity", "Flatten", "Reshape", "Transpose",
@@ -166,6 +170,9 @@ _BINARY_OPS = {"Add": "add", "Mul": "mul", "Sub": "sub", "Div": "div", "Pow": "p
 _UNARY_OPS = {"Relu": "relu", "Tanh": "tanh", "Sigmoid": "sigmoid", "Neg": "neg", "Abs": "abs", "Exp": "exp", "Sqrt": "sqrt", "Log": "log"}
 #: Attributes Gemm may carry; any other attribute is rejected.
 _GEMM_ATTRS = frozenset({"alpha", "beta", "transA", "transB"})
+#: Attributes the 1-D Conv importer understands (ONNX conv always carries a
+#: 4-D tensor, so the spatial lists have a height entry that must be trivial).
+_CONV_ATTRS = frozenset({"auto_pad", "dilations", "group", "kernel_shape", "pads", "strides"})
 #: ONNX Slice attributes (the opset-1 form; opset 10+ passes the same values
 #: as input tensors instead, so this set only gates the attribute spelling).
 _SLICE_ATTRS = frozenset({"starts", "ends", "axes", "steps"})
@@ -527,6 +534,8 @@ class _OnnxImporter:
 
         if op_type == "Gemm":
             result = self.emit_gemm(inputs, attrs)
+        elif op_type == "Conv":
+            result = self.emit_conv(inputs, attrs)
         elif op_type == "MatMul":
             _require_no_attrs(op_type, attrs)
             result = self.emit("matmul", [self.tensor(inputs[0]), self.tensor(inputs[1])])
@@ -604,6 +613,116 @@ class _OnnxImporter:
             alpha=float(attrs.get("alpha", 1.0)),
             beta=float(attrs.get("beta", 1.0)),
             transB=bool(int(attrs.get("transB", 0))),
+        )
+
+    def emit_conv(self, inputs: list[str], attrs: dict[str, Any]) -> int:
+        """Emit one fused ``conv1d`` node for a 1-D ONNX ``Conv``.
+
+        The fused kernel (``runtime/conv.zig``) owns the whole windowed
+        contraction — im2col, the cross-correlation, the bias add — so a torch
+        ``nn.Conv1d`` costs one node and one output-sized slot instead of the
+        ``~2L`` slice/mul/sum nodes the same arithmetic would otherwise need.
+
+        Two layouts collapse here: ONNX stores the weight as
+        ``(C_out, C_in/group, 1, K)``, and the kernel wants torch's
+        ``(C_out, C_in*K)`` (channel-major, then tap, with the height axis
+        dropped). Both are the same numbers, so this is a reshape of a baked
+        constant, not a graph op.
+
+        Three boundaries are refused rather than approximated:
+
+        - ``group != 1`` — the VM's ``samples`` axis runs ONE filter across
+          channel groups (it exists for MPPI-style sample batching, where N
+          rollouts run the same policy); ONNX's group conv stores a *distinct*
+          filter per group, so mapping one onto the other would silently compute
+          a different function.
+        - ``auto_pad`` other than ``NOTSET`` — ``SAME_*`` derives the padding
+          from the input length, while the kernel bakes ``pad`` into the node.
+        - a weight that is not an initializer, or width padding that is not
+          symmetric (the kernel takes one ``pad`` for both edges).
+
+        A missing bias becomes an explicit ``const(0.0)`` scalar, exactly as in
+        :meth:`emit_gemm`, so the kernel's three-operand contract stays uniform.
+
+        Returns:
+            The id of the emitted ``conv1d`` node.
+
+        Raises:
+            NotImplementedError: On unknown attributes, ``group != 1``, a
+                non-``NOTSET`` ``auto_pad``, a non-1-D weight, height-axis
+                stride/dilation/padding, or a non-initializer weight.
+            ValueError: On a channel mismatch between the activation and the
+                weight, a ``kernel_shape`` that disagrees with the weight, or
+                asymmetric width padding.
+        """
+        unknown = set(attrs) - _CONV_ATTRS
+        if unknown:
+            raise NotImplementedError(f"ONNX Conv carries unsupported attribute(s): {sorted(unknown)}")
+        if len(inputs) not in (2, 3):
+            raise NotImplementedError(f"ONNX Conv must have 2 or 3 inputs (got {len(inputs)})")
+        if str(attrs.get("auto_pad", "NOTSET")) != "NOTSET":
+            raise NotImplementedError(
+                f"ONNX Conv auto_pad={attrs['auto_pad']!r} is not supported: the kernel bakes a fixed "
+                "symmetric pad, while SAME_* derives it from the input length"
+            )
+        group = int(attrs.get("group", 1))
+        if group != 1:
+            raise NotImplementedError(
+                f"ONNX Conv group={group} is not supported: the VM's conv1d `samples` axis runs one "
+                "filter across channel groups (an MPPI-style sample batch), whereas ONNX stores a distinct "
+                "filter per group"
+            )
+
+        weight = self.initializers.get(inputs[1])
+        if weight is None:
+            raise NotImplementedError("ONNX Conv weight must be an initializer (a baked constant)")
+        if weight.ndim != 4 or weight.shape[2] != 1:
+            raise NotImplementedError(
+                f"ONNX Conv is 1-D only here (expected weight (C_out, C_in, 1, K), got {weight.shape})"
+            )
+        cout, cin, _, kernel = (int(d) for d in weight.shape)
+        declared = attrs.get("kernel_shape")
+        if declared is not None and tuple(int(d) for d in declared) != (1, kernel):
+            raise ValueError(f"ONNX Conv kernel_shape {tuple(declared)} disagrees with the weight {weight.shape}")
+
+        strides = tuple(int(d) for d in attrs.get("strides", (1, 1)))
+        dilations = tuple(int(d) for d in attrs.get("dilations", (1, 1)))
+        pads = tuple(int(d) for d in attrs.get("pads", (0, 0, 0, 0)))
+        if len(strides) != 2 or strides[0] != 1:
+            raise NotImplementedError(f"ONNX Conv strides {strides} are not 1-D (the height stride must be 1)")
+        if len(dilations) != 2 or dilations[0] != 1:
+            raise NotImplementedError(f"ONNX Conv dilations {dilations} are not 1-D (the height dilation must be 1)")
+        if len(pads) != 4 or pads[0] != 0 or pads[2] != 0:
+            raise NotImplementedError(f"ONNX Conv pads {pads} pad the height axis; only the width axis can be padded")
+        if pads[1] != pads[3]:
+            raise ValueError(
+                f"ONNX Conv pads {pads} are asymmetric in width ({pads[1]} vs {pads[3]}); the kernel takes one pad"
+            )
+
+        x = self.tensor(inputs[0])
+        x_value = self.value_of(x)
+        if x_value.ndim == 2 and x_value.shape[0] != cin:
+            raise ValueError(f"ONNX Conv activation has {x_value.shape[0]} channels but the weight expects {cin}")
+        if x_value.ndim == 1 and cin != 1:
+            if x_value.shape[0] % cin != 0:
+                raise ValueError(
+                    f"ONNX Conv activation has {x_value.shape[0]} values, not a whole multiple of {cin} channels"
+                )
+            # A flat (C*L,) port: split it into the (C, L) form the kernel reads.
+            x = self.emit("reshape", [x], target_shape=(cin, -1))
+
+        b = self.tensor(inputs[2]) if len(inputs) == 3 else self.const(0.0)
+        if self.value_of(b).size not in (1, cout):
+            raise ValueError(f"ONNX Conv bias must be a scalar or ({cout},), got {self.value_of(b).shape}")
+
+        w = self.const(np.asarray(weight, dtype=np.float64).reshape(cout, cin * kernel))
+        return self.emit(
+            "conv1d",
+            [x, w, b],
+            stride=strides[1],
+            pad=pads[1],
+            dilation=dilations[1],
+            samples=1,
         )
 
     # ── host-supplied randomness ──────────────────────────────────────────

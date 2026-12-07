@@ -626,16 +626,17 @@ def _is_f32_weight(node_index: int, node: Node, consumers: dict[int, list[tuple[
     True when every element round-trips through f32 exactly — the case for a
     model's float32 initializers, which the importer only widened — and every
     consumer is a contraction reading it as a weight operand: a ``gemm``'s B
-    (input position 1) or a recurrent cell's W/R (positions 1/2). That bounds
-    the mixed-dtype path to those VM arms, so no other arm sees a ``cst_f32``
-    node. A cell's bias B (position 3) is left on the f64 blob — it is tiny.
+    (input position 1), a ``conv1d``'s weight (position 1), or a recurrent
+    cell's W/R (positions 1/2). That bounds the mixed-dtype path to those VM
+    arms, so no other arm sees a ``cst_f32`` node. A cell's bias B (position 3)
+    is left on the f64 blob — it is tiny.
     """
     uses = consumers.get(node_index)
     if not uses:
         return False
     for ci, pos in uses:
         cop = g.nodes[ci].op
-        if cop == "gemm" and pos == 1:
+        if cop in ("gemm", "conv1d") and pos == 1:
             continue
         if cop in ("lstm", "gru", "rnn") and pos in (1, 2):
             continue

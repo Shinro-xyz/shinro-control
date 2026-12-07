@@ -4,14 +4,14 @@ const std = @import("std");
 
 pub const Op = enum {
     cst, cst_f32, abs, add, any, argmax,
-    cholesky, clip, concat, copy, cos, div,
-    elu, exp, gather, gelu, gemm, gru,
-    inp, inv, layernorm, leaky_relu, log, lstm,
-    lt, matmul, min, mod, mul, ne,
-    neg, one_hot, out, pow, relu, reshape,
-    rnn, sigmoid, sign, sin, slice, softmax,
-    solve_qp, sqrt, stack, sub, tanh, transpose,
-    where_op,
+    cholesky, clip, concat, conv1d, copy, cos,
+    div, elu, exp, gather, gelu, gemm,
+    gru, inp, inv, layernorm, leaky_relu, log,
+    lstm, lt, matmul, min, mod, mul,
+    ne, neg, one_hot, out, pow, relu,
+    reshape, rnn, sigmoid, sign, sin, slice,
+    softmax, solve_qp, sqrt, stack, sub, tanh,
+    transpose, where_op,
 };
 
 pub const Node = struct {
@@ -78,6 +78,10 @@ pub const const_blob: []const f64 = std.mem.bytesAsSlice(f64, &_consts);
 pub const const_blob_f32 = [_]f32{};
 pub const gemm_alpha = [_]f64{};
 pub const gemm_beta = [_]f64{};
+pub const conv1d_stride = [_]f64{};
+pub const conv1d_pad = [_]f64{};
+pub const conv1d_dilation = [_]f64{};
+pub const conv1d_samples = [_]f64{};
 pub const clip_lo = [_]f64{-0x1.0000000000000p-1, -0x1.0000000000000p-1, -0x1.0000000000000p+0};
 pub const clip_hi = [_]f64{0x1.0000000000000p-1, 0x1.0000000000000p-1, 0x1.0000000000000p+0};
 pub const elu_alpha = [_]f64{};
