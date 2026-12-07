@@ -183,6 +183,62 @@ def _build_lowered_ops_graph():
     )
 
 
+def _build_conv1d_graph():
+    """Every geometry path the fused ``conv1d`` kernel distinguishes.
+
+    One named output per cell, so the ``.so`` and ``interpret()`` can be
+    compared cell by cell: plain, zero-padded, strided, dilated, stride +
+    dilation together, multi-channel input, multi-channel output with a
+    per-channel bias, and the sample-batch ``groups`` axis (one shared filter
+    over independent channel groups).
+
+    Both weight blobs are exercised. ``w2_f32`` is f32-exact, so
+    ``_is_f32_weight`` routes it into ``const_blob_f32`` and the kernel takes its
+    mixed-dtype path; ``w3_f64`` (1/3, pi) does not survive the f32 round-trip
+    and stays on the f64 blob.
+    """
+    g = Graph()
+    outs = {}
+
+    x5 = g.input("cv_x5", (5,))
+    x8 = g.input("cv_x8", (8,))
+    x26 = g.input("cv_x26", (2, 6))
+    x16 = g.input("cv_x16", (1, 6))
+
+    w2_f32 = g.const(np.array([[0.5, -2.0]]))  # (C_out, C_in*K), f32-exact
+    w3_f64 = g.const(np.array([[1.0 / 3.0, np.pi, -0.1]]))  # not f32-exact
+    w_in2 = g.const(np.array([[1.0, 0.5, -1.0, 0.25]]))  # C_in=2, K=2
+    w_out2 = g.const(np.array([[1.0, 2.0, 3.0], [-1.0, 0.5, 0.25]]))  # C_out=2, K=3
+    w_grp = g.const(np.array([[1.0, -1.0]]))  # (C_out/groups, C_in/groups*K)
+    b_scalar = g.const(np.array([0.25]))
+    b_zero = g.const(np.array([0.0]))
+    b_two = g.const(np.array([0.5, -0.5]))
+
+    # L=5, K=2 -> 4; L + 2*pad - K + 1 with pad=1 -> 5
+    outs["f32_plain"] = g.emit("conv1d", [x5, w2_f32, b_scalar], (4,))
+    outs["f64_padded"] = g.emit("conv1d", [x5, w3_f64, b_zero], (5,), pad=1)
+    # L=8, K=3: stride 2 -> 3; dilation 2 -> 4; both -> 2
+    outs["strided"] = g.emit("conv1d", [x8, w3_f64, b_scalar], (3,), stride=2)
+    outs["dilated"] = g.emit("conv1d", [x8, w3_f64, b_zero], (4,), dilation=2)
+    outs["stride_dilation"] = g.emit("conv1d", [x8, w3_f64, b_zero], (2,), stride=2, dilation=2)
+    # (2, 6) with K=2 -> (1, 5): the contraction spans both input channels
+    outs["multi_in"] = g.emit("conv1d", [x26, w_in2, b_scalar], (1, 5))
+    # (1, 6) with C_out=2 and a per-channel bias, pad 1 -> (2, 6)
+    outs["multi_out_bias"] = g.emit("conv1d", [x16, w_out2, b_two], (2, 6), pad=1)
+    # 2 samples x 1 channel, one shared filter -> (2, 5)
+    outs["samples"] = g.emit("conv1d", [x26, w_grp, b_scalar], (2, 5), samples=2)
+
+    for name, src in outs.items():
+        g.output(name, src)
+    return ComposedGraph(
+        graph=g,
+        inputs=["cv_x5", "cv_x8", "cv_x26", "cv_x16"],
+        outputs=list(outs),
+        state_inputs=[],
+        state_outputs=[],
+    )
+
+
 def _build_mpc_graph():
     """Trace the base MPC_LTI and wrap it as a single-input step graph.
 
@@ -504,6 +560,13 @@ def base_so(tmp_path_factory):
 def lowered_ops_so(tmp_path_factory):
     """Build the .so from the lowered-ops graph once per session."""
     return _build_so(_build_lowered_ops_graph(), tmp_path_factory.mktemp("zig-build-ops"))
+
+
+@pytest.fixture(scope="module")
+def conv_so(tmp_path_factory):
+    """Build a dedicated .so for the conv1d cell graph (its own graph_data.zig)."""
+    d = tmp_path_factory.mktemp("zig-build-conv")
+    return _build_so(_build_conv1d_graph(), d, graph_path=d / "graph_data.zig")
 
 
 @pytest.fixture(scope="session")
@@ -1312,6 +1375,46 @@ class TestLoweredOpsOracle:
                 else:
                     assert name in exact_ops, f"unexpected op {name}"
                     assert np.array_equal(got, expected), f"op {name} diverged: got {got}, expected {expected}"
+
+
+class TestConv1dOracle:
+    """The fused conv1d kernel matches the numpy interpreter cell by cell.
+
+    Agreement is ~1e-13, not bit-exact: the kernel reduces one position's taps
+    through im2col + ``gemm`` (channel-major ``dot``), while the handler reduces
+    the same window with a single ``einsum``. Both are f64 and both are correct;
+    only the summation order differs.
+    """
+
+    def test_conv1d_matches_interpreter(self, conv_so):
+        lib, cg = conv_so
+        rng = np.random.default_rng(5)
+        n_out, n_state = output_split(cg)
+        assert n_state == 0
+
+        for _ in range(10):
+            feed = {
+                "cv_x5": rng.normal(0.0, 1.0, (5,)),
+                "cv_x8": rng.normal(0.0, 1.0, (8,)),
+                "cv_x26": rng.normal(0.0, 1.0, (2, 6)),
+                "cv_x16": rng.normal(0.0, 1.0, (1, 6)),
+            }
+            inputs = pack_arrays(cg, feed)
+            out, _ = step_so(lib, inputs, n_out, n_state)
+
+            traced = interpret(cg.graph, feed)
+            off = 0
+            for name in cg.outputs:
+                expected = np.asarray(traced[name]).ravel()
+                got = out[off : off + expected.size]
+                off += expected.size
+                np.testing.assert_allclose(
+                    got,
+                    expected,
+                    rtol=1e-12,
+                    atol=1e-13,
+                    err_msg=f"conv1d cell {name!r} diverged: got {got}, expected {expected}",
+                )
 
 
 class TestSmcOracle:

@@ -2225,3 +2225,88 @@ class TestReshapeMinusOne:
         )
         with pytest.raises(ValueError, match="does not divide"):
             import_onnx_policy(path)
+
+
+# ─── 1-D convolution ───────────────────────────────────────────────────────
+
+
+class TestConv:
+    """ONNX ``Conv`` → the fused ``conv1d`` op.
+
+    The importer folds ONNX's ``(C_out, C_in, 1, K)`` weight into the kernel's
+    torch-style ``(C_out, C_in*K)`` and refuses the shapes the kernel genuinely
+    cannot express (grouped conv with per-group filters, ``SAME_*`` auto
+    padding, asymmetric width padding) instead of approximating them.
+    """
+
+    def test_cross_correlation_with_padding(self, tmp_path):
+        from onnx import helper
+
+        # out[p] = x[p - 1] - x[p + 1] + 0.5  (a difference filter, pad=1)
+        w = np.array([[[[1.0, 0.0, -1.0]]]], dtype=np.float32)
+        b = np.array([0.5], dtype=np.float32)
+        path = _save(
+            [helper.make_node("Conv", ["state", "w", "b"], ["y"], pads=[0, 1, 0, 1])],
+            [_vi("state", [None, 6])],
+            [_vi("y", [None, 1, 1, 6])],
+            [_init("w", w), _init("b", b)],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        assert "conv1d" in _op_names(cg)
+        # A true convolution would flip the kernel and give x[p+1] - x[p-1].
+        got = _run(cg, np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+        np.testing.assert_allclose(got.ravel(), np.array([-1.5] * 5 + [5.5]), atol=1e-12)
+
+    def test_multi_channel_output(self, tmp_path):
+        from onnx import helper
+
+        # (C_out=2, C_in=1, 1, K=3): row 0 differences, row 1 is a unit tap
+        w = np.array([[[[1.0, 0.0, -1.0]]], [[[0.0, 1.0, 0.0]]]], dtype=np.float32)
+        b = np.array([0.5, -0.5], dtype=np.float32)
+        path = _save(
+            [
+                helper.make_node("Reshape", ["state", "shape"], ["x"]),
+                helper.make_node("Conv", ["x", "w", "b"], ["c"], pads=[0, 1, 0, 1]),
+                helper.make_node("Reshape", ["c", "flat"], ["y"]),
+            ],
+            [_vi("state", [None, 6])],
+            [_vi("y", [None, 12])],
+            [_init("w", w), _init("b", b), _int_init("shape", [1, 6]), _int_init("flat", [-1])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        got = _run(cg, np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+        # channel-major: the two rows are concatenated, not interleaved by position
+        expected = np.concatenate([np.full(5, -1.5), [5.5], np.arange(6) + 0.5])
+        np.testing.assert_allclose(got.ravel(), expected, atol=1e-12)
+
+    def test_grouped_conv_rejected(self, tmp_path):
+        from onnx import helper
+
+        # ONNX group conv stores a distinct filter per group; the VM's `groups`
+        # axis shares one filter across groups, so this must be refused.
+        w = np.array([[[[1.0]]], [[[1.0]]]], dtype=np.float32)
+        path = _save(
+            [helper.make_node("Conv", ["state", "w"], ["y"], group=2)],
+            [_vi("state", [None, 2])],
+            [_vi("y", [None, 2, 1, 1])],
+            [_init("w", w)],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="group=2"):
+            import_onnx_policy(path)
+
+    def test_auto_pad_rejected(self, tmp_path):
+        from onnx import helper
+
+        w = np.array([[[[1.0, 1.0, 1.0]]]], dtype=np.float32)
+        path = _save(
+            [helper.make_node("Conv", ["state", "w"], ["y"], auto_pad="SAME_UPPER")],
+            [_vi("state", [None, 6])],
+            [_vi("y", [None, 1, 1, 6])],
+            [_init("w", w)],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="auto_pad"):
+            import_onnx_policy(path)
