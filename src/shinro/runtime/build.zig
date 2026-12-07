@@ -81,6 +81,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // conv as a reusable module — 1-D convolution composed over the linalg
+    // kernels. conv.zig reaches linalg.zig by relative import inside this
+    // module (the lower.zig convention), so no named import is declared here:
+    // declaring one would put linalg.zig in two modules of the same compilation.
+    const conv_mod = b.createModule(.{
+        .root_source_file = b.path("conv.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // base.so — the C-ABI graph VM the Python host dlopen-s via ctypes.
     // entry.zig is the module root: it binds the generated graph (selected by
     // -Dgraph) and the bake (selected by -Dsolver_dir) into the VM's context
@@ -148,8 +158,9 @@ pub fn build(b: *std.Build) void {
     });
     b.getInstallStep().dependOn(&install_lib.step);
 
-    // Zig-side unit tests. Only linalg.zig for now; future test files slot
-    // in as additional test modules under runtime/tests/.
+    // Zig-side unit tests. Future test files slot in as additional test modules
+    // under runtime/tests/ (never @import("../x.zig") — Zig forbids imports
+    // outside a module's root path, so each one is exposed as a named module).
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/linalg.zig"),
         .target = target,
@@ -158,6 +169,18 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
+
+    // conv.zig unit tests: geometry derivation, the im2col window layout
+    // (position-major, zero-padded) and the gemm seam (bias, channel-major
+    // copy-out, per-group independence, f32 weight widening).
+    const conv_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/conv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "conv", .module = conv_mod }},
+    });
+    const conv_tests = b.addTest(.{ .root_module = conv_test_mod });
+    const run_conv_tests = b.addRunArtifact(conv_tests);
 
     // Zig-native C-ABI test of the VM: the graph-agnostic lower.zig exposed to
     // tests/lower.zig as the `lower` module, plus the small committed fixture
@@ -199,6 +222,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_conv_tests.step);
     test_step.dependOn(&run_emosqp_tests.step);
     test_step.dependOn(&run_lower_tests.step);
 

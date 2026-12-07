@@ -182,6 +182,119 @@ def _gemm(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarra
     return node.attrs.get("alpha", 1.0) * (a @ b) + node.attrs.get("beta", 1.0) * c
 
 
+@register_op(
+    "conv1d",
+    vm=VmOp(
+        attrs=(
+            AttrSpec("stride", 1),
+            AttrSpec("pad", 0),
+            AttrSpec("dilation", 1),
+            AttrSpec("samples", 1),
+        )
+    ),
+    trace=TraceSpec(params=lambda x, w, b, *, stride=1, pad=0, dilation=1, samples=1: None),
+)
+def _conv1d(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
+    """1-D convolution: cross-correlation over ``samples`` independent signals.
+
+    ``x`` is ``(channel_in, L)`` row-major; a 1-D signal is ``channel_in = 1``.
+    ``w`` is ``(cout_s, cin_s*K)`` — torch ``nn.Conv1d`` layout with the single
+    height axis dropped, channel-major then tap. ``b`` is ``(channel_out,)`` or a
+    single shared bias.
+
+    ``samples`` is **not** ONNX/PyTorch's ``groups``, and the name differs on
+    purpose. There, ``groups`` partitions the channels and gives every group its
+    own filter (``groups == C_in == C_out`` is depthwise conv), so the weight is
+    ``(C_out, C_in/groups, K)``. Here ``samples`` partitions the channels and runs
+    **one** filter across every partition: the weight is ``(cout_s, cin_s*K)`` and
+    does not grow with ``samples``. Sample ``s`` reads input channels
+    ``[s*cin_s, (s+1)*cin_s)`` and writes output channels
+    ``[s*cout_s, (s+1)*cout_s)``; taps outside ``[0, L)`` are zero padding. With
+    ``samples == 1`` this is a plain convolution; with
+    ``samples == channel_in == channel_out`` it is N rollouts of the same policy
+    through one kernel, which is what an MPPI batch needs.
+
+    The Zig mirror (``runtime/conv.zig``) composes the same two steps the numpy
+    body spells out — ``im2col`` for the window matrix, then ``la.gemm`` with
+    ``m = l_out, n = cout_s, transB = true`` for the contraction — so the two
+    engines agree to the oracle tolerance rather than merely mathematically. The
+    sum order differs (numpy reduces all ``cin_s*K`` taps at once, the kernel
+    reduces per channel then accumulates), which is why the ``.so`` comparison is
+    tolerant rather than exact.
+
+    A 1-D input whose output has a single channel stays 1-D; everything else is
+    ``(channel_out, l_out)``. That keeps the VM's ``rows=n, cols=1, vec=true``
+    convention unambiguous — ``vec`` implies ``channel_out == 1``.
+    """
+    x = values[node.inputs[0]]
+    w = values[node.inputs[1]]
+    b = values[node.inputs[2]]
+
+    stride = int(node.attrs.get("stride", 1))
+    pad = int(node.attrs.get("pad", 0))
+    dilation = int(node.attrs.get("dilation", 1))
+    samples = int(node.attrs.get("samples", 1))
+    if stride < 1 or dilation < 1 or samples < 1:
+        raise ValueError(f"conv1d: stride/dilation/samples must be >= 1, got {stride}/{dilation}/{samples}")
+
+    vec = x.ndim == 1
+    channel_in = 1 if vec else x.shape[0]
+    if channel_in % samples != 0:
+        raise ValueError(f"conv1d: {channel_in} input channels do not divide across samples={samples}")
+    cin_s = channel_in // samples
+
+    if w.ndim != 2 or w.shape[1] % cin_s != 0:
+        raise ValueError(
+            f"conv1d: weight shape {w.shape} is not (cout_s, cin_s*K) for channel_in={channel_in}, samples={samples}"
+        )
+    cout_s = w.shape[0]
+    channel_out = samples * cout_s
+    kernel = w.shape[1] // cin_s
+    if kernel < 1:
+        raise ValueError("conv1d: kernel size must be >= 1")
+
+    # The declared shape is the second witness for the weight layout: a shared
+    # per-sample filter gives `samples * w.shape[0]` output channels, while an
+    # ONNX per-group weight `(C_out, cin_s*K)` gives only `w.shape[0]`. With
+    # samples > 1 the two differ, so a graph whose declared shape came from ONNX
+    # intent is refused here instead of silently returning a differently grouped
+    # tensor. `shape` is empty for the tracer's shape probe, which has no
+    # declared shape yet.
+    if node.shape:
+        declared = node.shape[0] if len(node.shape) == 2 else 1
+        if declared != channel_out:
+            raise ValueError(
+                f"conv1d: declared output {tuple(node.shape)} implies {declared} channel(s), but samples="
+                f"{samples} over a {tuple(w.shape)} weight gives {channel_out}. `samples` runs ONE filter "
+                f"across independent channel groups; ONNX/PyTorch `groups` gives each group its own "
+                f"filter. Use samples=1 for a plain convolution."
+            )
+
+    x2 = np.asarray(x, dtype=np.float64).reshape(channel_in, -1)
+    l_in = x2.shape[1]
+    if l_in + 2 * pad < dilation * (kernel - 1) + 1:
+        raise ValueError(f"conv1d: kernel {kernel} wider than the padded signal (L={l_in}, pad={pad})")
+    if pad:
+        x2 = np.pad(x2, ((0, 0), (pad, pad)))
+
+    # (channel_in, l_out, kernel): every output position's taps, as a view. A
+    # dilated kernel spans `dilation*(K-1)+1` raw samples and takes every
+    # `dilation`-th tap inside that span — striding the *window* axis by dilation
+    # instead would skip whole windows, which is stride, not dilation.
+    span = dilation * (kernel - 1) + 1
+    win = np.lib.stride_tricks.sliding_window_view(x2, span, axis=1)[:, ::stride, ::dilation]
+    l_out = win.shape[1]
+    win = win.reshape(samples, cin_s, l_out, kernel)
+    y = np.einsum("sclk,ock->sol", win, np.asarray(w, dtype=np.float64).reshape(cout_s, cin_s, kernel))
+    y = np.ascontiguousarray(y).reshape(channel_out, l_out)
+
+    bias = np.asarray(b, dtype=np.float64).reshape(-1)
+    if bias.size not in (1, channel_out):
+        raise ValueError(f"conv1d: bias must be a scalar or ({channel_out},), got shape {bias.shape}")
+    y = y + (bias[0] if bias.size == 1 else bias.reshape(-1, 1))
+    return y.reshape(-1) if (vec and channel_out == 1) else y
+
+
 @register_op("add", vm=VmOp())
 def _add(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
     return values[node.inputs[0]] + values[node.inputs[1]]
