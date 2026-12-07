@@ -3,6 +3,7 @@ __pycache__/
 *.py[codz]
 *$py.class
 run_ci_local.txt
+*json.bak.*
 
 # Repo-local junk (removed 2026-09-21): editor session file + the retired
 # codebase index. Neither is ever a build input.
