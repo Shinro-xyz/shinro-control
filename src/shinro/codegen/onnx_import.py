@@ -288,6 +288,15 @@ class _OnnxImporter:
         self.tensors: dict[str, int] = {}
         self.inputs: dict[str, np.ndarray] = {}
         self.initializers: dict[str, np.ndarray] = {}
+        # ONNX-declared shape per tensor name, filled in build() from each
+        # value_info plus shape inference over the intermediates. The bound
+        # value (``self.values``) is normalized — batch axis collapsed — so an
+        # op whose spec numbers axes against the DECLARED tensor (Flatten)
+        # resolves against this map, never against the bound shape.
+        self.declared_shapes: dict[str, tuple[int | None, ...]] = {}
+        # Why shape inference failed in build(), kept for the refusal messages
+        # so "no declared shape" can say whether inference gave up or raised.
+        self._shape_inference_error: str | None = None
 
         # Recurrent-cell bookkeeping. Each cell binds its initial state to
         # fresh graph input ports (``state_h_<k>`` / ``state_c_<k>``) and
@@ -340,8 +349,29 @@ class _OnnxImporter:
         """
         self._resolve_action_cfg()
         onnx, numpy_helper = _onnx_modules()
-        graph_proto = onnx.load(self.model_path).graph
+        model = onnx.load(self.model_path)
+        # Fill the declarations for the intermediates: the file itself carries
+        # value_info only for inputs/outputs, and ops like Flatten compute their
+        # split positionally against exactly that declaration. Inference runs
+        # with strict_mode=False, so a model it rejects still imports (the error
+        # is remembered for the refusal messages), and a model it merely stops
+        # early on — a FLOAT-typed Reshape shape tensor, say — comes back
+        # unfilled WITHOUT raising: either way, consumers refuse when their own
+        # tensor is missing rather than guess.
+        try:
+            model = onnx.shape_inference.infer_shapes(model)
+        except Exception as exc:
+            self._shape_inference_error = f"{type(exc).__name__}: {exc}"
+        graph_proto = model.graph
         self.initializers = {t.name: np.asarray(numpy_helper.to_array(t), dtype=np.float64) for t in graph_proto.initializer}
+        # One home for "what is this tensor's declared shape": an initializer's
+        # own stored shape underneath the file's value_info, which wins (a valid
+        # file states the same size either way, and value_info is what ONNX ops
+        # reason over). Reads go through this map, never the raw graph proto.
+        self.declared_shapes = {
+            **{name: tuple(arr.shape) for name, arr in self.initializers.items()},
+            **{vi.name: _declared_dims(vi) for vi in (*graph_proto.input, *graph_proto.value_info, *graph_proto.output)},
+        }
 
         resolved_output = self.output_name or graph_proto.output[0].name
         nodes = list(graph_proto.node)
@@ -657,7 +687,7 @@ class _OnnxImporter:
             _require_no_attrs(op_type, attrs)
             result = self.emit("copy", [self.tensor(inputs[0])])
         elif op_type == "Flatten":
-            result = self.emit_flatten(self.tensor(inputs[0]), attrs)
+            result = self.emit_flatten(self.tensor(inputs[0]), attrs, inputs[0])
         elif op_type == "Reshape":
             result = self.emit_reshape(inputs, attrs)
         elif op_type == "Transpose":
@@ -1876,18 +1906,112 @@ class _OnnxImporter:
             raise NotImplementedError("ONNX Constant carries no supported value attribute")
         return self.const(np.asarray(arr, dtype=np.float64))
 
-    def emit_flatten(self, x_id: int, attrs: dict[str, Any]) -> int:
-        """Emit ``reshape`` for ONNX ``Flatten`` (dims before/after ``axis`` merged)."""
+    def _resolved_declared(self, x_name: str, count: int) -> list[int] | None:
+        """Declared dims of ``x_name`` with symbolic axes resolved, or None.
+
+        The one home for reading declared shapes against the batch-1 doctrine,
+        shared by every op whose spec numbers axes positionally (Flatten's
+        split, Reshape's ``0``-copy):
+
+        * a symbolic axis 0 at rank >= 2 is the batch/sequence axis and reads as
+          size 1 — this importer runs batch-1 (flatten_output rejects a
+          genuinely batched output);
+        * a rank-1 declaration has no batch axis, so its only axis is pinned by
+          ``count`` like any other single unknown;
+        * any one remaining symbolic axis is a single unknown in
+          ``count = prod(dims)`` and is pinned by it;
+        * anything further, or any resolution failing ``prod(dims) == count``,
+          returns None — the caller refuses with :meth:`_declared_refusal`.
+        """
+        declared = self.declared_shapes.get(x_name)
+        if not declared:
+            return None
+        dims: list[int] = []
+        symbolic: list[int] = []
+        for i, d in enumerate(declared):
+            if d is None or d <= 0:
+                dims.append(1)  # batch-1 at axis 0 (rank >= 2); placeholder elsewhere
+                if i > 0 or len(declared) == 1:
+                    symbolic.append(i)
+            else:
+                dims.append(d)
+        if len(symbolic) > 1:
+            return None
+        if symbolic:
+            others = int(np.prod(dims, dtype=np.int64))
+            if count % others:
+                return None
+            dims[symbolic[0]] = count // others
+        return dims if int(np.prod(dims, dtype=np.int64)) == count else None
+
+    def _declared_refusal(self, x_name: str, count: int) -> str:
+        """Cause-specific text for a tensor whose declared shape is unusable.
+
+        Three distinct states, three messages: the name is absent from the
+        model; the declaration exists but carries no tensor dimensions; or the
+        dimensions cannot be reconciled with the bound element count. The
+        inference-error note is model-level (it may have fired at an unrelated
+        node) and says so.
+        """
+        declared = self.declared_shapes.get(x_name)
+        if declared is None:
+            raised = f" (model-level shape inference had also raised: {self._shape_inference_error})" if self._shape_inference_error else ""
+            return (
+                f"ONNX tensor {x_name!r} has no declared shape{raised}: shape inference could not resolve "
+                "it and the split is not recoverable from the bound value — use Reshape with an "
+                "explicit target instead"
+            )
+        if not declared:
+            return f"ONNX tensor {x_name!r} has a declaration without tensor dimensions (a non-tensor or shapeless value_info)"
+        return (
+            f"ONNX tensor {x_name!r} declared {tuple(declared)!r} cannot be reconciled with its {count}-element "
+            "bound value (underdetermined symbolic axes or a mismatch) — use Reshape with an explicit "
+            "target instead"
+        )
+
+    def emit_flatten(self, x_id: int, attrs: dict[str, Any], x_name: str) -> int:
+        """Emit ``reshape`` for ONNX ``Flatten`` (dims before/after ``axis`` merged).
+
+        ONNX computes the split against the *declared* tensor — batch axis
+        included — while the importer's bound value has that axis (and possibly
+        more) already collapsed: reading it emitted ``(n, 1)`` for
+        ``Flatten(axis=1)`` on a flat port where the spec says ``(1, n)``, a
+        column vector the next Gemm then refused. The split therefore resolves
+        against ``declared_shapes`` — the same repair :meth:`emit_transpose`
+        performs by padding the bound shape back out — and the bound value
+        contributes only the element count, which must agree.
+
+        Symbolic declaration axes resolve through :meth:`_resolved_declared`,
+        the one home of the batch-1/count-pinning rules; any failure to resolve
+        surfaces through :meth:`_declared_refusal`.
+
+        Raises:
+            NotImplementedError: On unknown attributes, an unusable
+                declaration, an out-of-range ``axis``, or a declared/bound
+                count mismatch.
+        """
         unknown = set(attrs) - {"axis"}
         if unknown:
             raise NotImplementedError(f"ONNX Flatten carries unsupported attribute(s): {sorted(unknown)}")
-        shape = self.value_of(x_id).shape
-        n = len(shape)
+        bound_shape = self.value_of(x_id).shape
+        count = int(np.prod(bound_shape, dtype=np.int64)) if bound_shape else 1
+        dims = self._resolved_declared(x_name, count)
+        if dims is None:
+            raise NotImplementedError(self._declared_refusal(x_name, count))
         axis = int(attrs.get("axis", 1))
-        if not 0 <= axis <= n:
-            raise NotImplementedError(f"ONNX Flatten axis={axis} out of range for a rank-{n} input")
-        lead = int(np.prod(shape[:axis], dtype=np.int64)) if axis > 0 else 1
-        trail = int(np.prod(shape[axis:], dtype=np.int64)) if axis < n else 1
+        if not 0 <= axis <= len(dims):
+            raise NotImplementedError(f"ONNX Flatten axis={axis} out of range for the declared rank-{len(dims)} tensor {x_name!r}")
+        lead = int(np.prod(dims[:axis], dtype=np.int64)) if axis > 0 else 1
+        trail = int(np.prod(dims[axis:], dtype=np.int64)) if axis < len(dims) else 1
+        # _resolved_declared already guarantees prod(dims) == count, so this is
+        # the class guard against a future resolver that stops guaranteeing it:
+        # a declaration disagreeing with the bound count fails HERE, at the op,
+        # instead of at a consumer.
+        if lead * trail != count:
+            raise NotImplementedError(
+                f"ONNX Flatten {x_name!r} resolved to {tuple(dims)} at axis {axis} giving {lead}x{trail} "
+                f"but the bound value holds {count} elements: declared and bound shapes disagree"
+            )
         return self.emit("reshape", [x_id], target_shape=(lead, trail))
 
     def emit_reshape(self, inputs: list[str], attrs: dict[str, Any]) -> int:
@@ -1899,10 +2023,31 @@ class _OnnxImporter:
         xshape = self.value_of(x_id).shape
         shape_vals = [int(s) for s in np.asarray(self.value_of(self.tensor(inputs[1]))).ravel()]
         allow_zero = int(attrs.get("allowzero", 0)) == 1
+        # A target of 0 copies that axis of the DECLARED input (batch axis
+        # included). The bound value may have it collapsed, and reading the
+        # bound index here reproduced the exact (n, 1)-vs-(1, n) divergence
+        # the Flatten fix closed: target [0, -1] on a flat port emitted a column
+        # vector where ONNX says a row. With no declaration there is nothing to
+        # contradict the bound shape, so the bound index stands; a declaration
+        # that cannot be reconciled with the count refuses.
+        copy_declared = not allow_zero and any(v == 0 for v in shape_vals)
+        count = int(np.prod(xshape, dtype=np.int64)) if xshape else 1
+        declared_dims: list[int] | None = None
+        if copy_declared:
+            declared_dims = self._resolved_declared(inputs[0], count)
+            if declared_dims is None and self.declared_shapes.get(inputs[0]):
+                raise NotImplementedError(self._declared_refusal(inputs[0], count))
         target: list[int] = []
         for k, v in enumerate(shape_vals):
-            if v == 0 and not allow_zero:
-                target.append(xshape[k] if k < len(xshape) else 1)
+            if copy_declared and v == 0:
+                if declared_dims is None:
+                    target.append(xshape[k] if k < len(xshape) else 1)
+                elif k >= len(declared_dims):
+                    raise NotImplementedError(
+                        f"ONNX Reshape copies axis {k} of {inputs[0]!r}, beyond its declared rank {len(declared_dims)}"
+                    )
+                else:
+                    target.append(declared_dims[k])
             elif v < -1:
                 raise ValueError(f"ONNX Reshape target {shape_vals} has an invalid negative dimension {v}")
             else:
@@ -2303,13 +2448,19 @@ def _require_no_attrs(op_type: str, attrs: dict[str, Any]) -> None:
         raise NotImplementedError(f"ONNX op {op_type!r} carries unsupported attribute(s): {sorted(attrs)}")
 
 
-def _declared_last_dim(value_info: Any) -> int | None:
-    """Return the model input's declared last dimension, or None if symbolic."""
-    dims = value_info.type.tensor_type.shape.dim
-    if not dims:
-        return None
-    last = dims[-1]
-    return int(last.dim_value) if last.dim_value and last.dim_value > 0 else None
+def _declared_dims(value_info: Any) -> tuple[int | None, ...]:
+    """Declared dims of a value_info: concrete sizes, None for symbolic/absent.
+
+    The single reader for ONNX declaration shapes — ``_declared_obs`` and the
+    importer's ``declared_shapes`` map (whose values feed every
+    ``_resolved_declared`` call) go through here, so "symbolic" has one
+    vocabulary (None), the dim_value>0 test lives in exactly one place, and a
+    value_info with no tensor shape reads as fully symbolic instead of reaching
+    through a default instance.
+    """
+    if value_info.type.WhichOneof("value") != "tensor_type":
+        return ()
+    return tuple(int(d.dim_value) if d.dim_value and d.dim_value > 0 else None for d in value_info.type.tensor_type.shape.dim)
 
 
 def _declared_obs(value_info: Any) -> tuple[int | None, tuple[int, int] | None]:
@@ -2326,27 +2477,27 @@ def _declared_obs(value_info: Any) -> tuple[int | None, tuple[int, int] | None]:
         ``(n_obs, (h, w))``; the extents are None for a flat declaration, and
         ``n_obs`` is None when the declaration is symbolic.
     """
-    dims = [int(d.dim_value) if d.dim_value and d.dim_value > 0 else 0 for d in value_info.type.tensor_type.shape.dim]
+    dims = _declared_dims(value_info)
     # Normalize to rank <= 4 before reading the axes: strip surplus leading 1s
     # (an exporter may keep them), then drop the batch axis of a rank-4 (N, C, H, W)
-    # declaration — even when it is symbolic (dim_value 0). The old "strip every
+    # declaration — even when it is symbolic. The old "strip every
     # leading 1" walk collapsed (1, 1, 3, 3) all the way to (3, 3) and read it as
     # flat; the rank-4-only version fixed that but regressed (1, 1, 3, 3, 3).
-    while len(dims) > 4 and dims[0] in (0, 1):
+    while len(dims) > 4 and dims[0] in (None, 1):
         dims = dims[1:]
     if len(dims) == 4:
         dims = dims[1:]
     if len(dims) == 3:
-        if not all(d > 0 for d in dims):
+        c_h_w = [d for d in dims if d is not None]
+        if len(c_h_w) != 3:
             # A symbolic axis inside an image declaration: the count cannot be known,
             # and falling through would hand the caller a concrete width (dims[-1])
             # that is really only the last axis of a symbolic frame.
             return None, None
         # C may be 1: a grayscale frame is still an image, and the h = 1 case
         # (H = 1) is the 1-D signal spelled as a frame.
-        return dims[0] * dims[1] * dims[2], (dims[1], dims[2])
-    last = dims[-1] if dims else 0
-    return (last if last > 0 else None), None
+        return c_h_w[0] * c_h_w[1] * c_h_w[2], (c_h_w[1], c_h_w[2])
+    return (dims[-1] if dims else None), None
 
 
 def _obs_vector(values: Any, n_obs: int, field: str) -> np.ndarray:

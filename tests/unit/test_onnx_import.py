@@ -564,7 +564,7 @@ class TestExpandedOps:
     def test_reshape_and_flatten(self, tmp_path):
         from onnx import helper
 
-        shape = _init("shape", np.array([1, 3], dtype=np.int64))
+        shape = _int_init("shape", [1, 3])
         path = _save(
             [
                 helper.make_node("Reshape", ["state", "shape"], ["r"]),
@@ -582,7 +582,7 @@ class TestExpandedOps:
     def test_transpose_2d(self, tmp_path):
         from onnx import helper
 
-        shape = _init("shape", np.array([3, 1], dtype=np.int64))
+        shape = _int_init("shape", [3, 1])
         path = _save(
             [
                 helper.make_node("Reshape", ["state", "shape"], ["r"]),
@@ -2552,3 +2552,172 @@ class TestDeclaredObs:
         from shinro.codegen.onnx_import import _declared_obs
 
         assert tuple(_declared_obs(_vi("x", list(shape)))) == tuple(want)
+
+
+class TestFlatten:
+    """ONNX ``Flatten`` resolves its split against the DECLARED shape.
+
+    The importer's bound value has the batch axis collapsed, so reading it made
+    ``Flatten(axis=1)`` emit a column vector where the spec says a row — the
+    next Gemm then died on its inner dimension (``size 24 is different from
+    1``). The declared shape now comes from the port's value_info plus
+    ``shape_inference`` over the intermediates, the bound value contributes only
+    the element count, and a declaration that disagrees with that count is
+    refused at the op instead of at a consumer.
+    """
+
+    @pytest.mark.parametrize("batch", [1, None], ids=["concrete-batch", "symbolic-batch"])
+    def test_flatten_axis1_on_a_flat_port_is_a_row_vector(self, tmp_path, batch):
+        """The regression: bound ``(24,)``, declared ``(batch, 24)`` -> ``(1, 24)``."""
+        from onnx import helper
+
+        w = np.arange(1.0, 49.0).reshape(24, 2)
+        b = np.zeros(2, dtype=np.float32)
+        path = _save(
+            [
+                helper.make_node("Flatten", ["state"], ["f"], axis=1),
+                helper.make_node("Gemm", ["f", "w", "b"], ["y"]),
+            ],
+            [_vi("state", [batch, 24])],
+            [_vi("y", [1, 2])],
+            [_init("w", w), _init("b", b)],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=24)
+        x = np.arange(1.0, 25.0)
+        # before the fix the import itself died: reshape -> (24, 1) against a
+        # (24, 2) weight, inner dimension 1 vs 24
+        np.testing.assert_allclose(_run(cg, x).ravel(), x @ w, atol=1e-12)
+
+    @pytest.mark.parametrize("axis", [0, 2], ids=["axis0", "axis2"])
+    def test_flatten_axis_edges_resolve_from_the_declaration(self, tmp_path, axis):
+        """axis=0 -> (1, count); axis=2 on (1, 6) -> (6, 1).
+
+        Both splits are unreadable from the rank-1 bound value — axis=2 was
+        refused outright as \"out of range for a rank-1 input\" — and both were
+        pinned against onnx.shape_inference before being coded. An explicit
+        Reshape brings the result back to the flat action port.
+        """
+        from onnx import helper
+
+        path = _save(
+            [
+                helper.make_node("Flatten", ["state"], ["f"], axis=axis),
+                helper.make_node("Reshape", ["f", "flat"], ["y"]),
+            ],
+            [_vi("state", [1, 6])],
+            [_vi("y", [1, 6])],
+            [_int_init("flat", [-1])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=6)
+        x = np.arange(1.0, 7.0)
+        np.testing.assert_allclose(_run(cg, x).ravel(), x, atol=1e-12)
+
+    def test_unknown_flatten_attribute_refused(self, tmp_path):
+        from onnx import helper
+
+        path = _save(
+            [helper.make_node("Flatten", ["state"], ["y"], axis=1, extra=1)],
+            [_vi("state", [1, 6])],
+            [_vi("y", [1, 6])],
+            [],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="unsupported attribute"):
+            import_onnx_policy(path, n_x=6)
+
+    @pytest.mark.parametrize(
+        "declared",
+        [[1, None], [None, None]],
+        ids=["concrete-batch-symbolic-feature", "fully-symbolic"],
+    )
+    def test_flatten_symbolic_feature_resolves_from_the_count(self, tmp_path, declared):
+        """A symbolic feature axis is pinned by the bound element count.
+
+        ``(1, None)`` is the ``dynamic_axes`` export; ``(None, None)`` is the
+        fully-symbolic port ``state_keys`` already supports — so the import
+        carries ``state_keys``, the declared shape cannot give the length.
+        Batch-1 doctrine fixes axis 0, the count fixes the one remaining
+        unknown, and the result must match onnx.reference.ReferenceEvaluator —
+        before the count resolution these refused with "declared and bound
+        shapes disagree".
+        """
+        from onnx import helper
+
+        w = np.arange(1.0, 49.0).reshape(24, 2)
+        b = np.zeros(2, dtype=np.float32)
+        path = _save(
+            [
+                helper.make_node("Flatten", ["state"], ["f"], axis=1),
+                helper.make_node("Gemm", ["f", "w", "b"], ["y"]),
+            ],
+            [_vi("state", declared)],
+            [_vi("y", [1, 2])],
+            [_init("w", w), _init("b", b)],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, obs_cfg={"state_keys": list(range(24))})
+        x = np.arange(1.0, 25.0)
+        np.testing.assert_allclose(_run(cg, x).ravel(), x @ w, atol=1e-12)
+
+
+class TestDeclaredShapeClass:
+    """The bound-vs-declared class, closed on both remaining members.
+
+    Round 2 of the gate found two reachable members beyond Flatten: a rank-1
+    ``(None,)`` declaration regressed under batch-1 substitution, and
+    ``Reshape``'s ``0``-copy clause read the collapsed bound axis — the exact
+    ``(n, 1)``-vs-``(1, n)`` divergence ``emit_flatten`` was fixed for. Both
+    now resolve through ``_resolved_declared``.
+    """
+
+    @pytest.mark.parametrize("batch", [1, None], ids=["concrete-batch", "symbolic-batch"])
+    def test_reshape_zero_copy_reads_the_declared_axis(self, tmp_path, batch):
+        """target ``[0, -1]`` copies the DECLARED axis, not the bound one.
+
+        On a flat port the bound axis 0 is the feature (24), the declared one
+        is batch (1): the bound copy emits ``(24, 1)`` where ONNX says
+        ``(1, 24)`` and the next Gemm dies on ``size 24 is different from 1``.
+        """
+        from onnx import helper
+
+        w = np.arange(1.0, 49.0).reshape(24, 2)
+        b = np.zeros(2, dtype=np.float32)
+        path = _save(
+            [
+                helper.make_node("Reshape", ["state", "shape"], ["r"]),
+                helper.make_node("Gemm", ["r", "w", "b"], ["y"]),
+            ],
+            [_vi("state", [batch, 24])],
+            [_vi("y", [1, 2])],
+            [_init("w", w), _init("b", b), _int_init("shape", [0, -1])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=24)
+        x = np.arange(1.0, 25.0)
+        np.testing.assert_allclose(_run(cg, x).ravel(), x @ w, atol=1e-12)
+
+    @pytest.mark.parametrize("axis", [0, 1], ids=["axis0", "axis1"])
+    def test_flatten_on_a_rank1_declaration(self, tmp_path, axis):
+        """A ``(None,)`` declaration has no batch axis: its only axis pins from the count.
+
+        Unconditional batch-1 substitution turned ``(None,)`` into ``(1,)`` and
+        refused every split with \"declared and bound shapes disagree\", where
+        the parent commit imported the same model from the bound shape.
+        """
+        from onnx import helper
+
+        path = _save(
+            [
+                helper.make_node("Flatten", ["state"], ["f"], axis=axis),
+                helper.make_node("Reshape", ["f", "flat"], ["y"]),
+            ],
+            [_vi("state", [None])],
+            [_vi("y", [24])],
+            [_int_init("flat", [-1])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, obs_cfg={"state_keys": list(range(24))})
+        x = np.arange(1.0, 25.0)
+        np.testing.assert_allclose(_run(cg, x).ravel(), x, atol=1e-12)
