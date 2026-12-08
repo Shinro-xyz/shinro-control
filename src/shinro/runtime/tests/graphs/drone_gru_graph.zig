@@ -37,6 +37,7 @@ pub const Op = enum {
     neg,
     one_hot,
     out,
+    pool,
     pow,
     relu,
     reshape,
@@ -113,6 +114,16 @@ pub const conv_pad_w = [_]f64{};
 pub const conv_dilation_h = [_]f64{};
 pub const conv_dilation_w = [_]f64{};
 pub const conv_groups = [_]f64{};
+pub const pool_kernel_h = [_]f64{};
+pub const pool_kernel_w = [_]f64{};
+pub const pool_spatial_h = [_]f64{};
+pub const pool_spatial_w = [_]f64{};
+pub const pool_stride_h = [_]f64{};
+pub const pool_stride_w = [_]f64{};
+pub const pool_pad_h = [_]f64{};
+pub const pool_pad_w = [_]f64{};
+pub const pool_dilation_h = [_]f64{};
+pub const pool_dilation_w = [_]f64{};
 pub const clip_lo = [_]f64{};
 pub const clip_hi = [_]f64{};
 pub const elu_alpha = [_]f64{};

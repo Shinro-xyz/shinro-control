@@ -41,6 +41,7 @@ pub const Op = enum {
     reshape,
     clip,
     conv,
+    pool,
     where_op,
     any,
     copy,
