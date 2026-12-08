@@ -91,6 +91,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // pool as a reusable module — max/average pooling over the same flat image
+    // layout as conv. It reaches nothing outside std (no weight, no linalg seam),
+    // so the module declares no imports.
+    const pool_mod = b.createModule(.{
+        .root_source_file = b.path("pool.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // base.so — the C-ABI graph VM the Python host dlopen-s via ctypes.
     // entry.zig is the module root: it binds the generated graph (selected by
     // -Dgraph) and the bake (selected by -Dsolver_dir) into the VM's context
@@ -182,6 +191,18 @@ pub fn build(b: *std.Build) void {
     const conv_tests = b.addTest(.{ .root_module = conv_test_mod });
     const run_conv_tests = b.addRunArtifact(conv_tests);
 
+    // pool.zig unit tests: the derived extent (ceil-mode rounding and its
+    // correction), max-over-padding, both average divisors, the dilated tap walk,
+    // the 2-D window order and the channel-major write.
+    const pool_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/pool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pool", .module = pool_mod }},
+    });
+    const pool_tests = b.addTest(.{ .root_module = pool_test_mod });
+    const run_pool_tests = b.addRunArtifact(pool_tests);
+
     // Zig-native C-ABI test of the VM: the graph-agnostic lower.zig exposed to
     // tests/lower.zig as the `lower` module, plus the small committed fixture
     // graph (tests/lower_fixture_graph.zig) as its `graph_data`. Because the VM
@@ -223,6 +244,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_conv_tests.step);
+    test_step.dependOn(&run_pool_tests.step);
     test_step.dependOn(&run_emosqp_tests.step);
     test_step.dependOn(&run_lower_tests.step);
 

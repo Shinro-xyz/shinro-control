@@ -87,7 +87,7 @@ from typing import Any
 import numpy as np
 
 from shinro.codegen.compose import ComposedGraph
-from shinro.codegen.ops import OP_HANDLERS, has_op, missing_op_error
+from shinro.codegen.ops import OP_HANDLERS, _pool_out_extent, has_op, missing_op_error
 from shinro.codegen.tracing import Graph, Node
 
 #: C-ABI input port carrying the raw plant state (mirrors ``Controller.compute(state, ...)``).
@@ -106,6 +106,7 @@ _OBS_KEYS = frozenset({"input_name", "state_keys", "normalize", "obs_mean", "obs
 _SUPPORTED_OPS = frozenset(
     {
         "Gemm", "Conv", "MatMul", "Add", "Mul", "Sub", "Div", "Pow",
+        "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
         "Relu", "Tanh", "Sigmoid", "Elu", "LeakyRelu", "Gelu", "Softmax", "LayerNormalization",
         "Neg", "Abs", "Exp", "Sqrt", "Log", "Mod",
         "Clip", "Constant", "Identity", "Flatten", "Reshape", "Transpose",
@@ -174,6 +175,19 @@ _GEMM_ATTRS = frozenset({"alpha", "beta", "transA", "transB"})
 #: 4-D tensor, so the spatial lists always carry a height entry — trivial for a
 #: 1-D conv and real for a 2-D one.
 _CONV_ATTRS = frozenset({"auto_pad", "dilations", "group", "kernel_shape", "pads", "strides"})
+
+#: ONNX pooling ops the importer maps onto the fused ``pool`` node.
+_POOL_OPS = frozenset({"MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool"})
+#: Pooling ops whose reducer is the mean (the rest take the max).
+_AVERAGE_POOL_OPS = frozenset({"AveragePool", "GlobalAveragePool"})
+#: Pooling ops that reduce the whole spatial extent, i.e. take their window from the
+#: input rather than from ``kernel_shape``.
+_GLOBAL_POOL_OPS = frozenset({"GlobalAveragePool", "GlobalMaxPool"})
+#: Attributes any pooling op may carry. Each op is checked against this superset and
+#: an attribute outside it is refused rather than ignored.
+_POOL_ATTRS = frozenset(
+    {"auto_pad", "ceil_mode", "count_include_pad", "dilations", "kernel_shape", "pads", "strides", "storage_order"}
+)
 
 #: Ops that leave a rank-2 activation's (h, w) split intact: elementwise, unary and
 #: broadcast ops cannot permute positions, so their output carries the operand's
@@ -610,6 +624,8 @@ class _OnnxImporter:
             result = self.emit_gemm(inputs, attrs)
         elif op_type == "Conv":
             result = self.emit_conv(inputs, attrs)
+        elif op_type in _POOL_OPS:
+            result = self.emit_pool(inputs, attrs, op_type)
         elif op_type == "MatMul":
             _require_no_attrs(op_type, attrs)
             result = self.emit("matmul", [self.tensor(inputs[0]), self.tensor(inputs[1])])
@@ -881,6 +897,216 @@ class _OnnxImporter:
             raise ValueError(f"ONNX Conv produced shape {got}, not the ({cout}, {h_out * w_out}) its geometry declares")
         # A following conv needs this output's own split, which its flat form cannot
         # state. Recorded here, where the arithmetic that produced it is in view.
+        self.spatial[node] = (h_out, w_out)
+        return node
+
+    def emit_pool(self, inputs: list[str], attrs: dict[str, Any], op_type: str) -> int:
+        """Emit one fused ``pool`` node for an ONNX pooling op.
+
+        The fused kernel (``runtime/pool.zig``) owns the whole windowed
+        reduction, so a torch ``nn.MaxPool2d``/``nn.AvgPool2d``/``nn.AdaptiveAvgPool2d``
+        costs one node instead of a slice/reshape chain. ``GlobalAveragePool`` and
+        ``GlobalMaxPool`` are the same node with the window taken from the input
+        extent — they carry no attributes at all, so nothing about them is a
+        special case in the kernel.
+
+        ``AveragePool.count_include_pad`` and ``ceil_mode`` are geometry, not
+        cosmetics: the first picks the divisor (the padded window or the real-image
+        window) and the second changes the derived output extent, including
+        torch's "the last window must start inside the image" correction. Both are
+        passed through rather than approximated.
+
+        Boundaries refused rather than approximated:
+
+        - ``auto_pad`` other than ``NOTSET`` — ``SAME_*``/``VALID`` derive the padding
+          from the extent, while the kernel bakes ``pad`` into the node;
+        - ``storage_order=1`` — col-major only renumbers the ``Indices`` output,
+          which this importer never produces (the dispatch's single-output rule
+          already refuses a two-output ``MaxPool``);
+        - ``count_include_pad`` on a max pool — a max has no divisor, so the flag
+          would be a no-op that reads as intent;
+        - asymmetric padding on an axis, or a kernel rank above 2 (the VM is flat
+          1-D/2-D);
+        - a 2-D pool whose activation extents are unknown: a flat ``(C, H*W)``
+          operand has forgotten which axis is which, so the split must arrive from
+          a Reshape to ``(C, H, W)`` or from the model's declared input shape.
+
+        Returns:
+            The id of the emitted ``pool`` node.
+
+        Raises:
+            NotImplementedError: On unknown attributes, a non-``NOTSET``
+                ``auto_pad``, ``storage_order=1``, a 3-D kernel, or a 2-D pool whose
+                activation extents are unknown.
+            ValueError: On a ``kernel_shape`` that does not fit the padded axis,
+                asymmetric padding, or ``count_include_pad`` on a max pool.
+        """
+        unknown = set(attrs) - _POOL_ATTRS
+        if unknown:
+            raise NotImplementedError(f"ONNX {op_type} carries unsupported attribute(s): {sorted(unknown)}")
+        if len(inputs) != 1:
+            raise NotImplementedError(f"ONNX {op_type} must have 1 input (got {len(inputs)})")
+        if str(attrs.get("auto_pad", "NOTSET")) != "NOTSET":
+            raise NotImplementedError(
+                f"ONNX {op_type} auto_pad={attrs['auto_pad']!r} is not supported: the kernel bakes a fixed "
+                "symmetric pad, while SAME_*/VALID derive it from the input extent"
+            )
+        if int(attrs.get("storage_order", 0)) != 0:
+            raise NotImplementedError(
+                f"ONNX {op_type} storage_order=1 (column-major indices) is not supported: it only renumbers "
+                "the Indices output, which this importer does not produce"
+            )
+        average = op_type in _AVERAGE_POOL_OPS
+        global_pool = op_type in _GLOBAL_POOL_OPS
+
+        x = self.tensor(inputs[0])
+        x_value = self.value_of(x)
+        # Extents recorded on the operand (a declared (N, C, H, W) input or a Reshape
+        # to (C, H, W)), if any. Pooling *shrinks* the image, so nothing about it can
+        # be read off the flat operand either — the split is the same requirement conv
+        # has, for the same reason.
+        ext = self.spatial.get(x)
+        # Pooling has no weight, so the channel count has no other witness: with the
+        # split recorded, it comes from the extent (a flat (C*H*W,) port holding an
+        # HxW image has C = len/(H*W) channels); without one, a flat operand is one
+        # channel and a 2-D operand states its own rows.
+        flat = x_value.ndim == 1
+        if ext is not None:
+            channel_in = int(x_value.size) // (ext[0] * ext[1])
+        else:
+            channel_in = 1 if flat else int(x_value.shape[0])
+        span = int(x_value.size) // channel_in if channel_in else 0
+
+        rank1 = False
+        # Bound here rather than in the branch below: a global pool takes its window from
+        # the extent and has no kernel_shape, so the refusal messages further down must
+        # not reference a name that only exists on the other path.
+        kernels: tuple[int, ...] = ()
+        if global_pool:
+            if ext is None:
+                raise NotImplementedError(
+                    f"ONNX {op_type} needs the activation's height and width, and {tuple(x_value.shape)} "
+                    "carries only their product. Supply them with a Reshape to (C, H, W) or declare the input "
+                    "as (N, C, H, W)"
+                )
+            spatial_h, spatial_w = ext
+            k_h, k_w = spatial_h, spatial_w
+            s_h = s_w = 1
+            p_h = p_w = 0
+            d_h = d_w = 1
+            ceil_mode = False
+            count_include_pad = False
+        else:
+            kernels = tuple(int(d) for d in attrs.get("kernel_shape") or ())
+            if len(kernels) not in (1, 2):
+                raise NotImplementedError(
+                    f"ONNX {op_type} kernel_shape={kernels} is rank-{len(kernels)}; only 1-D and 2-D pooling "
+                    "map here — a 3-D pool would need a third axis in the window walk"
+                )
+            rank1 = len(kernels) == 1
+            k_h, k_w = (1, kernels[0]) if rank1 else kernels
+
+            def spatial_pair(name: str, default: int) -> tuple[int, int]:
+                """Per-axis (h, w) from an ONNX attribute listing one entry per axis."""
+                raw = attrs.get(name)
+                if raw is None:
+                    # A 1-D pool has a unit height axis, so its height value is fixed
+                    # at 1 rather than repeated from the width default.
+                    return (1, default) if rank1 else (default, default)
+                vals = tuple(int(d) for d in raw)
+                want = 1 if rank1 else 2
+                if len(vals) != want:
+                    raise ValueError(f"ONNX {op_type} {name}={vals} needs {want} entr{'y' if want == 1 else 'ies'} (h, w)")
+                return (1, vals[0]) if rank1 else (vals[0], vals[1])
+
+            s_h, s_w = spatial_pair("strides", 1)
+            d_h, d_w = spatial_pair("dilations", 1)
+            pads = tuple(int(d) for d in attrs.get("pads") or (0,) * (2 if rank1 else 4))
+            if len(pads) != (2 if rank1 else 4):
+                raise ValueError(
+                    f"ONNX {op_type} pads={pads} needs {2 if rank1 else 4} entries "
+                    f"(begin{' h, begin w, end h, end w' if not rank1 else ', end'})"
+                )
+            half = len(pads) // 2
+            # ONNX pads are [begin..., end...]; the kernel takes one symmetric pad per
+            # axis, so an asymmetric axis is refused rather than averaged into a
+            # different pool.
+            if pads[:half] != pads[half:]:
+                raise ValueError(
+                    f"ONNX {op_type} pads {pads} are asymmetric per axis; the kernel takes one pad per axis"
+                )
+            p_h, p_w = (0, pads[0]) if rank1 else (pads[0], pads[1])
+            ceil_mode = bool(int(attrs.get("ceil_mode", 0)))
+            count_include_pad = bool(int(attrs.get("count_include_pad", 0)))
+            if count_include_pad and not average:
+                raise ValueError(
+                    f"ONNX {op_type} sets count_include_pad, which only applies to average pooling — a max "
+                    "over a window has no divisor"
+                )
+
+        if ext is not None:
+            spatial_h, spatial_w = ext
+            if spatial_h * spatial_w != span:
+                raise ValueError(
+                    f"ONNX {op_type} activation {tuple(x_value.shape)} does not hold a {spatial_h}x{spatial_w} "
+                    "image; the extents recorded for it disagree with its length"
+                )
+            if flat and channel_in > 1:
+                # A flat (C*H*W,) port: split it into the (C, H*W) form the kernel
+                # reads. The split comes from the model's declaration, not from this
+                # reshape, which is why `ext` was read above.
+                x = self.emit("reshape", [x], target_shape=(channel_in, span))
+                x_value = self.value_of(x)
+        elif rank1 and k_h == 1 and s_h == 1 and p_h == 0 and d_h == 1:
+            # The height axis is unit-length and untouched: the 1-D collapse. The
+            # operand is one row, so there is nothing to infer.
+            spatial_h, spatial_w = 1, span
+        else:
+            raise NotImplementedError(
+                f"ONNX {op_type} kernel {kernels} needs the activation's height and width, and "
+                f"{tuple(x_value.shape)} carries only their product: the flat form has forgotten which "
+                "axis is which. Supply them with a Reshape to (C, H, W) — the import collapses that "
+                "target to (C, H*W) and remembers the two extents — or keep the pool 1-D"
+            )
+
+        for axis, size, kernel, pad, dil in (
+            ("height", spatial_h, k_h, p_h, d_h),
+            ("width", spatial_w, k_w, p_w, d_w),
+        ):
+            reach = dil * (kernel - 1) + 1
+            if size + 2 * pad < reach:
+                raise ValueError(
+                    f"ONNX {op_type} kernel {kernel} (dilation {dil}) reaches {reach} samples but the {axis} "
+                    f"is {size} long with pad {pad}"
+                )
+        h_out = _pool_out_extent(spatial_h, k_h, p_h, s_h, d_h, ceil_mode)
+        w_out = _pool_out_extent(spatial_w, k_w, p_w, s_w, d_w, ceil_mode)
+
+        node = self.emit(
+            "pool",
+            [x],
+            kernel_h=k_h,
+            kernel_w=k_w,
+            spatial_h=spatial_h,
+            spatial_w=spatial_w,
+            stride_h=s_h,
+            stride_w=s_w,
+            pad_h=p_h,
+            pad_w=p_w,
+            dilation_h=d_h,
+            dilation_w=d_w,
+            average=average,
+            count_include_pad=count_include_pad,
+            ceil_mode=ceil_mode,
+        )
+        # The oracle owns the output shape; this cross-check pins the extents handed
+        # to it, so a geometry that disagrees with the arithmetic is caught here
+        # rather than inherited by the next node in the chain.
+        got = tuple(self.value_of(node).shape)
+        if got not in ((channel_in, h_out * w_out), (h_out * w_out,)):
+            raise ValueError(f"ONNX {op_type} produced shape {got}, not the ({channel_in}, {h_out * w_out}) its geometry declares")
+        # A following conv or pool needs this output's own split, which its flat form
+        # cannot state. Recorded here, where the arithmetic that produced it is in view.
         self.spatial[node] = (h_out, w_out)
         return node
 

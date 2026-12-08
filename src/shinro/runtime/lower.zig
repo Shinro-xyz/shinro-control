@@ -33,6 +33,7 @@
 const std = @import("std");
 const la = @import("linalg.zig");
 const conv = @import("conv.zig");
+const pool = @import("pool.zig");
 
 /// Resolve a conv node's comptime geometry. One place builds the config, so the
 /// execution arm and the container-scope scratch scan cannot disagree, and the
@@ -125,6 +126,73 @@ fn convScratchLen(comptime g: anytype) usize {
         if (node.op == .conv) m = @max(m, ConvType(g, node).cols_len);
     }
     return m;
+}
+
+/// Resolve a pool node's comptime geometry. Same shape as `ConvType`, one
+/// difference: pooling has no weight, so the only cross-check available is the
+/// operand's length against the declared extents and the derived extent against
+/// the declared output. Pooling preserves channels, so the declared rows must
+/// equal the operand's channel count — nothing else pins that.
+fn PoolType(comptime g: anytype, comptime node: anytype) type {
+    const x_n = g.nodes[node.inputs[0]];
+    // aux packs the table index in the upper bits and three flags in bits 0..2
+    // (declaration order: average, count_include_pad, ceil_mode).
+    const idx = node.aux / 8;
+    const bits = node.aux % 8;
+    const average = bits & 1 != 0;
+    const count_include_pad = bits & 2 != 0;
+    const ceil_mode = bits & 4 != 0;
+
+    const kernel_h: usize = comptime @intFromFloat(g.pool_kernel_h[idx]);
+    const kernel_w: usize = comptime @intFromFloat(g.pool_kernel_w[idx]);
+    const spatial_h: usize = comptime @intFromFloat(g.pool_spatial_h[idx]);
+    const spatial_w: usize = comptime @intFromFloat(g.pool_spatial_w[idx]);
+    const stride_h: usize = comptime @intFromFloat(g.pool_stride_h[idx]);
+    const stride_w: usize = comptime @intFromFloat(g.pool_stride_w[idx]);
+    const pad_h: usize = comptime @intFromFloat(g.pool_pad_h[idx]);
+    const pad_w: usize = comptime @intFromFloat(g.pool_pad_w[idx]);
+    const dil_h: usize = comptime @intFromFloat(g.pool_dilation_h[idx]);
+    const dil_w: usize = comptime @intFromFloat(g.pool_dilation_w[idx]);
+
+    const channel_in = if (x_n.vec) 1 else x_n.rows;
+    const in_len = if (x_n.vec) x_n.rows else x_n.cols;
+    // Unlike conv, whose `out_len` is one partition's length, the pool kernel writes
+    // the whole tensor, so the declared length is the node's total element count.
+    const declared_len = node.rows * node.cols;
+
+    const C = pool.Pool2d(.{
+        .channel_in = channel_in,
+        .kernel = .{ kernel_h, kernel_w },
+        .in_shape = .{ spatial_h, spatial_w },
+        .stride = .{ stride_h, stride_w },
+        .pad = .{ pad_h, pad_w },
+        .dilation = .{ dil_h, dil_w },
+        .average = average,
+        .count_include_pad = count_include_pad,
+        .ceil_mode = ceil_mode,
+    });
+    comptime {
+        if (x_n.vec and spatial_h != 1) @compileError(
+            "pool: a 1-D operand (vec) carries no height axis, so spatial_h must be 1",
+        );
+        if (node.vec and C.h_out != 1) @compileError(
+            "pool: a 1-D output (vec) is one row of positions, so the declared geometry must give h_out == 1",
+        );
+        if (C.spatial_in != in_len) @compileError(
+            "pool: spatial_h*spatial_w disagrees with the operand length — the flat operand carries " ++
+                "h*w only, so both extents must be declared",
+        );
+        // Pooling never changes the channel count, so the output's row count is
+        // the operand's. A graph that declares otherwise would have forward write
+        // channel_in planes into a buffer sized for another number of planes.
+        if (!node.vec and node.rows != C.channel_in) @compileError(
+            "pool: pooling preserves channels, so the declared rows must equal the operand's channel count",
+        );
+        if (C.out_len != declared_len) @compileError(
+            "pool: traced output length disagrees with the declared kernel/stride/pad/dilation/ceil_mode",
+        );
+    }
+    return C;
 }
 
 /// Instantiate the comptime graph VM over a context type.
@@ -562,6 +630,17 @@ pub fn Vm(comptime Ctx: type) type {
                             break :blk C.forward(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
                         };
                         for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    },
+                    // .pool — max/average pooling: one window reduction per output
+                    // position over pool.Pool2d, with 1-D as the h = 1 case. One
+                    // operand (x, (channel_in, h_in*w_in) row-major) and no weight, so
+                    // there is no scratch buffer and no dtype seam: the kernel writes
+                    // straight into this node's workspace slot. Geometry, the extent
+                    // gates and the channel-preserving gate all live in PoolType.
+                    .pool => {
+                        const x = node_input(g.nodes[0..], node, &workspace);
+                        const C = PoolType(g, node);
+                        C.forward(x, out[0..C.out_len]);
                     },
                     // .lstm / .gru / .rnn — one fused recurrent step each
                     // (linalg.lstm_cell / gru_cell / rnn_cell). Operands are

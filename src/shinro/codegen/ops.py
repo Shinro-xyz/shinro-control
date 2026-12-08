@@ -371,6 +371,185 @@ def _conv(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarra
     return y.reshape(-1) if (vec and channel_out == 1) else y
 
 
+def _pool_out_extent(
+    extent: int, kernel: int, pad: int, stride: int, dilation: int, ceil_mode: bool
+) -> int:
+    """Output extent per axis — the numpy mirror of ``runtime/pool.zig``'s ``outExtent``.
+
+    PyTorch's ``pooling_output_shape_pad_lr``: round the output up under
+    ``ceil_mode``, then drop a last window whose start lies at or past the padded
+    image (without that correction an all-padding output row can appear). Kept in
+    one place so the importer's recorded extents and the kernel's derived ones are
+    the same arithmetic; ``_pool`` cross-checks the result against the traced
+    operand, so a drift between the two is a test failure rather than a wrong
+    image.
+    """
+    span = dilation * (kernel - 1) + 1
+    num = extent + 2 * pad - span + (stride - 1 if ceil_mode else 0)
+    out = num // stride + 1
+    if ceil_mode and (out - 1) * stride >= extent + pad:
+        out -= 1
+    return out
+
+
+@register_op(
+    "pool",
+    vm=VmOp(
+        attrs=(
+            AttrSpec("kernel_h", 1),
+            AttrSpec("kernel_w", 0),
+            AttrSpec("spatial_h", 1),
+            AttrSpec("spatial_w", 0),
+            AttrSpec("stride_h", 1),
+            AttrSpec("stride_w", 1),
+            AttrSpec("pad_h", 0),
+            AttrSpec("pad_w", 0),
+            AttrSpec("dilation_h", 1),
+            AttrSpec("dilation_w", 1),
+        ),
+        # Three bools: which reducer, the average divisor, and the ceil rounding.
+        flags=("average", "count_include_pad", "ceil_mode"),
+    ),
+    trace=TraceSpec(
+        params=lambda x,
+        *,
+        kernel_h=1,
+        kernel_w=0,
+        spatial_h=1,
+        spatial_w=0,
+        stride_h=1,
+        stride_w=1,
+        pad_h=0,
+        pad_w=0,
+        dilation_h=1,
+        dilation_w=1,
+        average=False,
+        count_include_pad=False,
+        ceil_mode=False: None
+    ),
+)
+def _pool(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
+    """2-D max/average pooling over the flat image layout, 1-D as the ``h = 1`` case.
+
+    One window walk serves both reducers, mirroring ``runtime/pool.zig``: the
+    geometry (window, stride, padding, dilation) is shared, so splitting the two
+    reductions would put two copies of the bounds arithmetic in step by hand.
+    Pooling is per-channel — a window never crosses a channel plane — so this op
+    has no ``groups``.
+
+    Padding is a *value* per reducer: ``-inf`` for a max (a padded tap can never
+    win) and ``0`` for an average (a padded tap adds nothing to the sum). The
+    average divisor is then the one knob left, and ``count_include_pad`` picks it:
+    the window clipped to the padded image (padding counted as elements) versus the
+    window clipped to the real image. A max has no divisor, so the flag on a max
+    pool is refused rather than ignored.
+
+    Under ``ceil_mode`` the last window may run past the padded edge. The output
+    extent is rounded up exactly as torch rounds it (:func:`_pool_out_extent`,
+    correction included) and the array is padded by the difference so the vectorized
+    window read has the elements the kernel's bounds check would have skipped.
+
+    A 1-D input stays 1-D; everything else is ``(channel_in, spatial_out)``. That
+    keeps the VM's ``vec`` convention unambiguous.
+    """
+    x = values[node.inputs[0]]
+
+    def attr(name: str, default: int) -> int:
+        return int(node.attrs.get(name, default))
+
+    def flag(name: str) -> bool:
+        return bool(node.attrs.get(name, False))
+
+    kernel_h, kernel_w = attr("kernel_h", 1), attr("kernel_w", 0)
+    spatial_h, spatial_w = attr("spatial_h", 1), attr("spatial_w", 0)
+    stride_h, stride_w = attr("stride_h", 1), attr("stride_w", 1)
+    pad_h, pad_w = attr("pad_h", 0), attr("pad_w", 0)
+    dil_h, dil_w = attr("dilation_h", 1), attr("dilation_w", 1)
+    average = flag("average")
+    count_include_pad = flag("count_include_pad")
+    ceil_mode = flag("ceil_mode")
+    if kernel_w < 1 or spatial_w < 1:
+        raise ValueError(
+            f"pool: kernel_w={kernel_w} / spatial_w={spatial_w} must be declared (>= 1) — the window and "
+            "the input extents are geometry the node states, not something read off the operand"
+        )
+    if min(kernel_h, spatial_h, stride_h, stride_w, dil_h, dil_w) < 1 or min(pad_h, pad_w) < 0:
+        raise ValueError(
+            f"pool: kernel/stride/dilation must be >= 1 and pads >= 0, got "
+            f"kernel={kernel_h}x{kernel_w} spatial={spatial_h}x{spatial_w} "
+            f"stride={stride_h}x{stride_w} pad={pad_h}x{pad_w} dilation={dil_h}x{dil_w}"
+        )
+    if count_include_pad and not average:
+        raise ValueError("pool: count_include_pad only applies to average pooling — a max has no divisor")
+
+    vec = x.ndim == 1
+    channel_in = 1 if vec else x.shape[0]
+    if channel_in * spatial_h * spatial_w != x.size:
+        raise ValueError(
+            f"pool: operand of shape {x.shape} is not (channel_in={channel_in},"
+            f" spatial_h={spatial_h}, spatial_w={spatial_w}) = {channel_in * spatial_h * spatial_w} values"
+        )
+
+    span_h = dil_h * (kernel_h - 1) + 1
+    span_w = dil_w * (kernel_w - 1) + 1
+    if spatial_h + 2 * pad_h < span_h:
+        raise ValueError(f"pool: kernel_h {kernel_h} does not fit the padded height (H={spatial_h}, pad={pad_h})")
+    if spatial_w + 2 * pad_w < span_w:
+        raise ValueError(f"pool: kernel_w {kernel_w} does not fit the padded width (W={spatial_w}, pad={pad_w})")
+    h_out = _pool_out_extent(spatial_h, kernel_h, pad_h, stride_h, dil_h, ceil_mode)
+    w_out = _pool_out_extent(spatial_w, kernel_w, pad_w, stride_w, dil_w, ceil_mode)
+
+    # The declared shape is the second witness: the traced output must be
+    # (channel_in, h_out*w_out), so a geometry that disagrees with what the graph
+    # declared is refused here instead of returning a differently sized image.
+    if node.shape:
+        declared = node.shape[1] if len(node.shape) == 2 else node.shape[0]
+        if declared != h_out * w_out:
+            raise ValueError(
+                f"pool: declared output {tuple(node.shape)} has {declared} position(s) per channel, but "
+                f"kernel={kernel_h}x{kernel_w} stride={stride_h}x{stride_w} pad={pad_h}x{pad_w} "
+                f"dilation={dil_h}x{dil_w} ceil_mode={ceil_mode} on {spatial_h}x{spatial_w} gives "
+                f"{h_out}x{w_out} = {h_out * w_out}"
+            )
+
+    # Pad so the ceil-mode windows are reachable: the last window's far edge sits
+    # at (out-1)*stride + span, which can exceed the padded extent by up to
+    # stride-1. `extra` is that difference, and the values there are the same as
+    # the symmetric pad (they are outside the image either way).
+    pad_shape = (
+        (0, 0),
+        (pad_h, pad_h + max(0, (h_out - 1) * stride_h + span_h - (spatial_h + 2 * pad_h))),
+        (pad_w, pad_w + max(0, (w_out - 1) * stride_w + span_w - (spatial_w + 2 * pad_w))),
+    )
+    x3 = np.asarray(x, dtype=np.float64).reshape(channel_in, spatial_h, spatial_w)
+    xp = np.pad(x3, pad_shape, constant_values=np.float64(-np.inf) if not average else np.float64(0.0))
+
+    def windows(a: np.ndarray) -> np.ndarray:
+        """The window view: strided over positions, dilated over taps, per channel."""
+        w = np.lib.stride_tricks.sliding_window_view(a, (span_h, span_w), axis=(1, 2))
+        return w[:, ::stride_h, ::stride_w, ::dil_h, ::dil_w]
+
+    win = windows(xp)
+    if win.shape[1] != h_out or win.shape[2] != w_out:  # pragma: no cover — pad_shape guarantees it
+        raise ValueError(f"pool: window view is {win.shape[1:3]}, expected ({h_out}, {w_out})")
+    if not average:
+        y = win.max(axis=(3, 4))
+    else:
+        # Count the taps each window really has, by windowing a mask. Separable (a
+        # rectangle's count is rows*cols), and the tap slicing matches the data
+        # window so a dilated pool counts only what it reads.
+        ph, pw = xp.shape[1], xp.shape[2]
+        real = np.zeros((1, ph, pw), dtype=np.float64)
+        real[0, pad_h : pad_h + spatial_h, pad_w : pad_w + spatial_w] = 1.0
+        padded = np.zeros((1, ph, pw), dtype=np.float64)
+        padded[0, : spatial_h + 2 * pad_h, : spatial_w + 2 * pad_w] = 1.0
+        counts = windows(real).sum(axis=(3, 4)) if not count_include_pad else windows(padded).sum(axis=(3, 4))
+        totals = win.sum(axis=(3, 4))
+        y = np.divide(totals, counts, out=np.zeros_like(totals), where=counts > 0)
+    y = np.ascontiguousarray(y).reshape(channel_in, h_out * w_out)
+    return y.reshape(-1) if vec else y
+
+
 @register_op("add", vm=VmOp())
 def _add(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
     return values[node.inputs[0]] + values[node.inputs[1]]

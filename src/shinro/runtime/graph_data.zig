@@ -8,10 +8,10 @@ pub const Op = enum {
     div, elu, exp, gather, gelu, gemm,
     gru, inp, inv, layernorm, leaky_relu, log,
     lstm, lt, matmul, min, mod, mul,
-    ne, neg, one_hot, out, pow, relu,
-    reshape, rnn, sigmoid, sign, sin, slice,
-    softmax, solve_qp, sqrt, stack, sub, tanh,
-    transpose, where_op,
+    ne, neg, one_hot, out, pool, pow,
+    relu, reshape, rnn, sigmoid, sign, sin,
+    slice, softmax, solve_qp, sqrt, stack, sub,
+    tanh, transpose, where_op,
 };
 
 pub const Node = struct {
@@ -89,6 +89,16 @@ pub const conv_pad_w = [_]f64{};
 pub const conv_dilation_h = [_]f64{};
 pub const conv_dilation_w = [_]f64{};
 pub const conv_groups = [_]f64{};
+pub const pool_kernel_h = [_]f64{};
+pub const pool_kernel_w = [_]f64{};
+pub const pool_spatial_h = [_]f64{};
+pub const pool_spatial_w = [_]f64{};
+pub const pool_stride_h = [_]f64{};
+pub const pool_stride_w = [_]f64{};
+pub const pool_pad_h = [_]f64{};
+pub const pool_pad_w = [_]f64{};
+pub const pool_dilation_h = [_]f64{};
+pub const pool_dilation_w = [_]f64{};
 pub const clip_lo = [_]f64{-0x1.0000000000000p-1, -0x1.0000000000000p-1, -0x1.0000000000000p+0};
 pub const clip_hi = [_]f64{0x1.0000000000000p-1, 0x1.0000000000000p-1, 0x1.0000000000000p+0};
 pub const elu_alpha = [_]f64{};
