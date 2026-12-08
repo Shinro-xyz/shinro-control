@@ -50,7 +50,8 @@ N_FEEDS = 10
 def _linalg_graph(g: Graph):
     """matmul dispatch classes, transpose square/non-square, inv sizes, reshape,
     fused gemm (both weight layouts + epilogue + bias classes), fused conv
-    (1-D/2-D signals, pad/stride/dilation, multi-channel, groups)."""
+    (1-D/2-D signals, pad/stride/dilation, multi-channel, groups), fused pool
+    (max/average, both divisors, ceil, dilation, 1-D and 2-D windows)."""
     outs = {}
 
     a22 = g.input("a22", (2, 2))
@@ -141,6 +142,37 @@ def _linalg_graph(g: Graph):
     outs["conv_groups"] = g.emit("conv", [cv26, cw_grp, cb_two], (2, 5), kernel_w=2, spatial_w=6, groups=2)
     outs["conv_depthwise_2d"] = g.emit(
         "conv", [cv2d, cw_2d, cb_two], (2, 6), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=4, groups=2
+    )
+
+    # pool: the fused window reduction. Reuses the conv cells' inputs (pool has
+    # one operand, no weight), one cell per geometry the kernel distinguishes:
+    # both reducers, both average divisors, ceil_mode changing the extent,
+    # dilated taps, stride on a multi-channel signal, a padded 2-D window and
+    # the global case (kernel == extent -> one position per channel).
+    outs["pool_1d_max"] = g.emit("pool", [cv5], (3,), kernel_w=3, spatial_w=5)
+    outs["pool_1d_avg_pad"] = g.emit(
+        "pool", [cv5], (5,), kernel_w=3, spatial_w=5, pad_w=1, average=True
+    )
+    outs["pool_1d_cip"] = g.emit(
+        "pool", [cv5], (5,), kernel_w=3, spatial_w=5, pad_w=1, average=True, count_include_pad=True
+    )
+    # ceil: floor((6-3)/2)+1 = 2, ceil rounds to 3 — the only cell where the two differ
+    outs["pool_ceil"] = g.emit("pool", [cv16], (1, 3), kernel_w=3, spatial_w=6, stride_w=2, ceil_mode=True)
+    outs["pool_1d_dilated"] = g.emit("pool", [cv8], (4,), kernel_w=3, spatial_w=8, dilation_w=2)
+    outs["pool_2ch_stride"] = g.emit("pool", [cv26], (2, 3), kernel_w=2, spatial_w=6, stride_w=2)
+    # 3x4 image, 3x3 window, pad 1 -> 3x4, average over the padded window
+    outs["pool_2d_avg_pad"] = g.emit(
+        "pool", [cv2d], (2, 12), kernel_h=3, kernel_w=3, spatial_h=3, spatial_w=4,
+        pad_h=1, pad_w=1, average=True, count_include_pad=True,
+    )
+    # 3x4 image, 2x2 window, stride 2 -> h: (3-2)/2+1 = 1, w: (4-2)/2+1 = 2
+    outs["pool_2d_stride"] = g.emit(
+        "pool", [cv2d], (2, 2), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=4,
+        stride_h=2, stride_w=2,
+    )
+    # global average: kernel == extent -> one position per channel
+    outs["pool_global_avg"] = g.emit(
+        "pool", [cv2d], (2, 1), kernel_h=3, kernel_w=4, spatial_h=3, spatial_w=4, average=True
     )
 
     specs = {

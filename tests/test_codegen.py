@@ -1186,3 +1186,53 @@ class TestConvContract:
         g.output("y", g.emit("conv", [x, w, b], (2, 5), kernel_w=2, spatial_w=6, groups=2, shared=True))
         with pytest.raises(ValueError, match="shared=True"):
             interpret(g, {"x": np.ones((2, 6))})
+
+
+class TestPoolContract:
+    """The declared geometry is a contract, not a hint.
+
+    Pooling has no weight, so the second witness available to ``conv`` (the
+    weight's row count) does not exist; what remains is the *declared output
+    shape* against the derived extent, and the operand's length against the
+    declared extents. Both are refused loudly — the whole class guards against a
+    graph that disagrees with its own arithmetic, which the lowered ``.so`` would
+    otherwise turn into a compile error three files away.
+    """
+
+    def test_declared_output_must_match_the_derived_extent(self):
+        g = Graph()
+        x = g.input("x", (7,))
+        # 7 with a 3-window gives 5 positions; (6,) claims one fewer.
+        g.output("y", g.emit("pool", [x], (6,), kernel_w=3, spatial_w=7))
+        with pytest.raises(ValueError, match="position"):
+            interpret(g, {"x": np.ones(7)})
+
+    def test_operand_length_pinned_to_the_declared_extents(self):
+        g = Graph()
+        x = g.input("x", (9,))
+        # A 3x4 frame claims 12 positions' worth of geometry; the operand holds 9.
+        # (4x6 and 6x4 would be the same count, so the claim is the only witness.)
+        g.output("y", g.emit("pool", [x], (3,), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=4))
+        with pytest.raises(ValueError, match="is not"):
+            interpret(g, {"x": np.ones(9)})
+
+    def test_count_include_pad_is_refused_on_a_max(self):
+        g = Graph()
+        x = g.input("x", (5,))
+        g.output(
+            "y",
+            g.emit("pool", [x], (5,), kernel_w=3, spatial_w=5, pad_w=1, count_include_pad=True),
+        )
+        with pytest.raises(ValueError, match="count_include_pad"):
+            interpret(g, {"x": np.ones(5)})
+
+    def test_1d_input_stays_1d(self):
+        g = Graph()
+        x = g.input("x", (7,))
+        g.output("y", g.emit("pool", [x], (5,), kernel_w=3, spatial_w=7, average=True))
+        out = interpret(g, {"x": np.arange(1.0, 8.0)})["y"]
+        # A 1-D operand yields a 1-D result: the VM's vec convention means
+        # "one channel, one row of positions", and flattening it here would
+        # silently reinterpret a (1, L) operand as a flat one.
+        assert out.ndim == 1
+        np.testing.assert_allclose(out, [2.0, 3.0, 4.0, 5.0, 6.0])

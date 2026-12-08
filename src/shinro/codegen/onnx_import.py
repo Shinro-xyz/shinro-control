@@ -2327,9 +2327,23 @@ def _declared_obs(value_info: Any) -> tuple[int | None, tuple[int, int] | None]:
         ``n_obs`` is None when the declaration is symbolic.
     """
     dims = [int(d.dim_value) if d.dim_value and d.dim_value > 0 else 0 for d in value_info.type.tensor_type.shape.dim]
-    while len(dims) > 2 and dims[0] == 1:
+    # Normalize to rank <= 4 before reading the axes: strip surplus leading 1s
+    # (an exporter may keep them), then drop the batch axis of a rank-4 (N, C, H, W)
+    # declaration — even when it is symbolic (dim_value 0). The old "strip every
+    # leading 1" walk collapsed (1, 1, 3, 3) all the way to (3, 3) and read it as
+    # flat; the rank-4-only version fixed that but regressed (1, 1, 3, 3, 3).
+    while len(dims) > 4 and dims[0] in (0, 1):
         dims = dims[1:]
-    if len(dims) == 3 and all(d > 1 for d in dims):
+    if len(dims) == 4:
+        dims = dims[1:]
+    if len(dims) == 3:
+        if not all(d > 0 for d in dims):
+            # A symbolic axis inside an image declaration: the count cannot be known,
+            # and falling through would hand the caller a concrete width (dims[-1])
+            # that is really only the last axis of a symbolic frame.
+            return None, None
+        # C may be 1: a grayscale frame is still an image, and the h = 1 case
+        # (H = 1) is the 1-D signal spelled as a frame.
         return dims[0] * dims[1] * dims[2], (dims[1], dims[2])
     last = dims[-1] if dims else 0
     return (last if last > 0 else None), None
