@@ -49,7 +49,7 @@ N_FEEDS = 10
 
 def _linalg_graph(g: Graph):
     """matmul dispatch classes, transpose square/non-square, inv sizes, reshape,
-    fused gemm (both weight layouts + epilogue + bias classes), fused conv1d
+    fused gemm (both weight layouts + epilogue + bias classes), fused conv
     (1-D/2-D signals, pad/stride/dilation, multi-channel, groups)."""
     outs = {}
 
@@ -111,29 +111,37 @@ def _linalg_graph(g: Graph):
     outs["gemm_alpha_beta"] = g.emit("gemm", [v2, w_nk, bias3], (3,), transB=True, alpha=0.5, beta=2.0)
     outs["gemm_full_bias"] = g.emit("gemm", [a22, w_nk, full_bias], (2, 3), transB=True)
 
-    # conv1d: the fused 1-D convolution. Covers the 1-D (vec) and 2-D signal
-    # classes, zero padding, stride, dilation, multi-channel in/out, the scalar
-    # vs per-channel bias, and the sample-batch `groups` axis. Weights are
-    # consts; an f32-exact one takes const_blob_f32 (the mixed-dtype path).
+    # conv: the fused convolution. Covers the 1-D (vec) and 2-D signal classes,
+    # zero padding, stride, dilation, multi-channel in/out, the scalar vs
+    # per-channel bias, torch-style groups (one filter per group), the shared
+    # filter (`shared=True`), and a 2-D image window. Weights are consts; an
+    # f32-exact one takes const_blob_f32 (the mixed-dtype path).
     cv5 = g.input("cv5", (5,))
     cv8 = g.input("cv8", (8,))
     cv26 = g.input("cv26", (2, 6))
     cv16 = g.input("cv16", (1, 6))
+    cv2d = g.input("cv2d", (2, 12))  # two channels of a 3x4 image
     cw2 = g.emit("const", [], (1, 2), value=np.array([[0.5, -2.0]]))
     cw3 = g.emit("const", [], (1, 3), value=np.array([[1.0 / 3.0, np.pi, -0.1]]))
     cw_in2 = g.emit("const", [], (1, 4), value=np.array([[1.0, 0.5, -1.0, 0.25]]))
     cw_out2 = g.emit("const", [], (2, 3), value=np.array([[1.0, 2.0, 3.0], [-1.0, 0.5, 0.25]]))
-    cw_grp = g.emit("const", [], (1, 2), value=np.array([[1.0, -1.0]]))
+    cw_shared = g.emit("const", [], (1, 2), value=np.array([[1.0, -1.0]]))
+    cw_grp = g.emit("const", [], (2, 2), value=np.array([[1.0, -1.0], [0.5, 2.0]]))
+    cw_2d = g.emit("const", [], (2, 4), value=np.array([[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0]]))
     cb_scalar = g.emit("const", [], (1,), value=np.array([0.25]))
     cb_two = g.emit("const", [], (2,), value=np.array([0.5, -0.5]))
-    outs["conv1d_1d"] = g.emit("conv1d", [cv5, cw2, cb_scalar], (4,))
-    outs["conv1d_padded"] = g.emit("conv1d", [cv5, cw3, zero], (5,), pad=1)
-    outs["conv1d_strided"] = g.emit("conv1d", [cv8, cw3, cb_scalar], (3,), stride=2)
-    outs["conv1d_dilated"] = g.emit("conv1d", [cv8, cw3, zero], (4,), dilation=2)
-    outs["conv1d_stride_dilation"] = g.emit("conv1d", [cv8, cw3, zero], (2,), stride=2, dilation=2)
-    outs["conv1d_multi_in"] = g.emit("conv1d", [cv26, cw_in2, cb_scalar], (1, 5))
-    outs["conv1d_multi_out_bias"] = g.emit("conv1d", [cv16, cw_out2, cb_two], (2, 6), pad=1)
-    outs["conv1d_samples"] = g.emit("conv1d", [cv26, cw_grp, cb_scalar], (2, 5), samples=2)
+    outs["conv_1d"] = g.emit("conv", [cv5, cw2, cb_scalar], (4,), kernel_w=2, spatial_w=5)
+    outs["conv_padded"] = g.emit("conv", [cv5, cw3, zero], (5,), kernel_w=3, spatial_w=5, pad_w=1)
+    outs["conv_strided"] = g.emit("conv", [cv8, cw3, cb_scalar], (3,), kernel_w=3, spatial_w=8, stride_w=2)
+    outs["conv_dilated"] = g.emit("conv", [cv8, cw3, zero], (4,), kernel_w=3, spatial_w=8, dilation_w=2)
+    outs["conv_stride_dilation"] = g.emit("conv", [cv8, cw3, zero], (2,), kernel_w=3, spatial_w=8, stride_w=2, dilation_w=2)
+    outs["conv_multi_in"] = g.emit("conv", [cv26, cw_in2, cb_scalar], (1, 5), kernel_w=2, spatial_w=6)
+    outs["conv_multi_out_bias"] = g.emit("conv", [cv16, cw_out2, cb_two], (2, 6), kernel_w=3, spatial_w=6, pad_w=1)
+    outs["conv_shared"] = g.emit("conv", [cv26, cw_shared, cb_scalar], (2, 5), kernel_w=2, spatial_w=6, groups=2, shared=True)
+    outs["conv_groups"] = g.emit("conv", [cv26, cw_grp, cb_two], (2, 5), kernel_w=2, spatial_w=6, groups=2)
+    outs["conv_depthwise_2d"] = g.emit(
+        "conv", [cv2d, cw_2d, cb_two], (2, 6), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=4, groups=2
+    )
 
     specs = {
         "a22": ((2, 2), "free"),
@@ -159,6 +167,7 @@ def _linalg_graph(g: Graph):
         "cv8": ((8,), "free"),
         "cv26": ((2, 6), "free"),
         "cv16": ((1, 6), "free"),
+        "cv2d": ((2, 12), "free"),
     }
     return outs, specs
 

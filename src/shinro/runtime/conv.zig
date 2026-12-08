@@ -23,13 +23,15 @@
 // different sums), so both extents are declared by the node and pinned by the
 // caller against traced shapes.
 //
-// `samples` is NOT ONNX/PyTorch's `groups`. There, `groups` partitions channels
-// and gives every group its own filter (groups == C_in == C_out is depthwise
-// conv). Here `samples` partitions channels and runs ONE filter over every
-// partition: N independent signals through the same kernel, which is what an
-// MPPI rollout batch needs and what keeps the weight blob from growing with N.
-// The two conventions are not interchangeable, so the name deliberately differs
-// and the VM's arm refuses a per-group weight at compile time.
+// `groups` is ONNX/PyTorch's `groups`: it partitions the channels and gives every
+// group its own filter (groups == C_in == C_out is depthwise conv). `shared` then
+// says those groups run ONE filter between them — N independent signals through
+// the same kernel, which is what an MPPI rollout batch needs and what keeps the
+// weight blob from growing with N. The two conventions compute different
+// functions and take different weight matrices: shared is (cout_g, cin_g*K),
+// grouped is (channel_out, cin_g*K). The row count is the only thing that tells
+// them apart, so `forward` slices rows per group unless they are shared and the
+// VM's arm refuses a weight that is neither shape.
 //
 // The im2col scratch is caller-provided rather than a local: a 224x224 stem with
 // cin_s = 3 and a 3x3 kernel is 1.33M f64 (10.6 MB), and 113 MB at cin_s = 32,
@@ -41,9 +43,7 @@ const la = @import("linalg.zig");
 
 /// Geometry for `Conv1d` — the 1-D spelling of `Conv2dConfig`, translated by
 /// `Conv1d` at the bottom of this file. `channel_in`/`channel_out` are totals; the
-/// kernel works one sample at a time (`cin_s`/`cout_s`), and the single weight of
-/// shape `(cout_s, cin_s*kernel)` is shared by every sample, so the weight blob
-/// does not grow with `samples`.
+/// kernel works one group at a time (`cin_s`/`cout_s`).
 pub const Conv1dConfig = struct {
     channel_in: usize,
     kernel: usize,
@@ -52,9 +52,12 @@ pub const Conv1dConfig = struct {
     stride: usize = 1,
     pad: usize = 0,
     dilation: usize = 1,
-    /// Independent channel groups sharing one filter — a sample/batch axis, not
-    /// ONNX's per-group-filter axis. `1` is a plain convolution.
-    samples: usize = 1,
+    /// Channel partitions (ONNX/PyTorch `groups`). `1` is a plain convolution.
+    groups: usize = 1,
+    /// Run ONE filter across every group instead of one per group — the MPPI
+    /// sample-batch convention. The weight is (cout_g, cin_g*kernel) when shared
+    /// and (channel_out, cin_g*kernel) otherwise.
+    shared: bool = false,
 };
 
 /// Geometry for `Conv2d`. Per-axis fields are `[2]usize` with the outer axis (h)
@@ -73,9 +76,12 @@ pub const Conv2dConfig = struct {
     /// Symmetric zero padding per axis.
     pad: [2]usize = .{ 0, 0 },
     dilation: [2]usize = .{ 1, 1 },
-    /// Independent channel groups sharing one filter — a sample/batch axis, not
-    /// ONNX's per-group-filter axis. `1` is a plain convolution.
-    samples: usize = 1,
+    /// Channel partitions (ONNX/PyTorch `groups`). `1` is a plain convolution.
+    groups: usize = 1,
+    /// Run ONE filter across every group instead of one per group — the MPPI
+    /// sample-batch convention. The weight is (cout_g, *patch_len) when shared and
+    /// (channel_out, *patch_len) otherwise.
+    shared: bool = false,
 };
 
 pub fn Conv2d(comptime cfg: Conv2dConfig) type {
@@ -83,8 +89,8 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
     comptime {
         if (cfg.channel_in == 0 or cfg.channel_out == 0)
             @compileError("conv: channel counts must be >= 1");
-        if (cfg.samples == 0 or cfg.channel_in % cfg.samples != 0 or cfg.channel_out % cfg.samples != 0)
-            @compileError("conv: channel_in and channel_out must be divisible by samples");
+        if (cfg.groups == 0 or cfg.channel_in % cfg.groups != 0 or cfg.channel_out % cfg.groups != 0)
+            @compileError("conv: channel_in and channel_out must be divisible by groups");
         for (0..2) |a| {
             // Kernel first: `kernel - 1` underflows in usize when it is 0, which
             // would surface as "operation caused overflow" instead of a sentence.
@@ -109,7 +115,8 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
     }
 
     return struct {
-        pub const samples = cfg.samples;
+        pub const groups = cfg.groups;
+        pub const shared = cfg.shared;
         pub const channel_in = cfg.channel_in;
         pub const channel_out = cfg.channel_out;
         pub const kernel = cfg.kernel;
@@ -132,9 +139,15 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// is the h_out == 1 case, not a differently-named quantity.
         pub const spatial_out = h_out * w_out;
 
-        /// Channels per partition; the kernel works one partition at a time.
-        pub const cin_s = channel_in / samples;
-        pub const cout_s = channel_out / samples;
+        /// Channels per group; the kernel works one group at a time.
+        pub const cin_s = channel_in / groups;
+        pub const cout_s = channel_out / groups;
+
+        /// Weight rows: one block per group when every group has its own filter,
+        /// a single block when they share one. This is the count a caller must pin
+        /// the weight's row count to — both layouts are valid matrices, so nothing
+        /// else about the shapes tells them apart.
+        pub const weight_rows = if (shared) cout_s else channel_out;
 
         /// Input values per channel — the flat extent of the `(channel_in, ...)`
         /// operand.
@@ -208,8 +221,9 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// graph's `(cout_s, spatial_out)` contract — that transpose is the line
         /// that silently wrote every output channel onto row 0 when it was wrong.
         ///
-        /// `w` is the *shared* weight: the caller passes the same slice for every
-        /// sample, which is the whole point of the `samples` axis.
+        /// `w` is one group's row block: the shared block when `shared`, otherwise
+        /// this group's own. The caller decides, because only the row count says
+        /// which convention the weight was baked for.
         pub fn apply(
             comptime TB: type,
             x: []const f64,
@@ -246,11 +260,12 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             return out;
         }
 
-        /// Whole layer: one `apply` per sample, all sharing `w`. Sample `si` reads
-        /// input channels `[si*cin_s, (si+1)*cin_s)` and writes output channels
-        /// `[si*cout_s, (si+1)*cout_s)`, so with `samples == 1` this is a plain
-        /// convolution and with `samples == channel_in == channel_out` it is N
-        /// independent signals through one filter.
+        /// Whole layer: one `apply` per group. Group `si` reads input channels
+        /// `[si*cin_s, (si+1)*cin_s)`, writes output channels
+        /// `[si*cout_s, (si+1)*cout_s)`, and contracts the `si`-th weight row block
+        /// — or the one shared block when `shared`, which is the whole difference
+        /// between the two conventions. With `groups == 1` this is a plain
+        /// convolution.
         pub fn forward(
             comptime TB: type,
             x: []const f64,
@@ -264,10 +279,17 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     @compileError("conv: bias must be (channel_out,) or a scalar");
             }
             var out: [channel_out * spatial_out]f64 = undefined;
-            for (0..samples) |si| {
+            for (0..groups) |si| {
                 const xs: []const f64 = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
                 const bs: []const f64 = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
-                const r = apply(TB, xs, w, bs, if (bias_len == 1) 1 else cout_s, cols);
+                // Shared: the same rows for every group. Grouped: this group's own
+                // block, so the blob is (channel_out, patch_len) and grows with the
+                // group count the way torch's weight does.
+                const ws: []const TB = if (shared)
+                    w[0 .. cout_s * patch_len]
+                else
+                    w[si * cout_s * patch_len ..][0 .. cout_s * patch_len];
+                const r = apply(TB, xs, ws, bs, if (bias_len == 1) 1 else cout_s, cols);
                 for (0..cout_s * spatial_out) |i| out[si * cout_s * spatial_out + i] = r[i];
             }
             return out;
@@ -287,6 +309,7 @@ pub fn Conv1d(comptime cfg: Conv1dConfig) type {
         .stride = .{ 1, cfg.stride },
         .pad = .{ 0, cfg.pad },
         .dilation = .{ 1, cfg.dilation },
-        .samples = cfg.samples,
+        .groups = cfg.groups,
+        .shared = cfg.shared,
     });
 }

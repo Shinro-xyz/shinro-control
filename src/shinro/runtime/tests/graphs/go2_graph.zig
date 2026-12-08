@@ -12,7 +12,7 @@ pub const Op = enum {
     cholesky,
     clip,
     concat,
-    conv1d,
+    conv,
     copy,
     cos,
     div,
@@ -105,10 +105,17 @@ const _weights: [753664]u8 align(@alignOf(f32)) = @embedFile("go2_weights.bin").
 pub const const_blob_f32: []const f32 = std.mem.bytesAsSlice(f32, &_weights);
 pub const gemm_alpha = [_]f64{ 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0 };
 pub const gemm_beta = [_]f64{ 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0 };
-pub const conv1d_stride = [_]f64{};
-pub const conv1d_pad = [_]f64{};
-pub const conv1d_dilation = [_]f64{};
-pub const conv1d_samples = [_]f64{};
+pub const conv_kernel_h = [_]f64{};
+pub const conv_kernel_w = [_]f64{};
+pub const conv_spatial_h = [_]f64{};
+pub const conv_spatial_w = [_]f64{};
+pub const conv_stride_h = [_]f64{};
+pub const conv_stride_w = [_]f64{};
+pub const conv_pad_h = [_]f64{};
+pub const conv_pad_w = [_]f64{};
+pub const conv_dilation_h = [_]f64{};
+pub const conv_dilation_w = [_]f64{};
+pub const conv_groups = [_]f64{};
 pub const clip_lo = [_]f64{};
 pub const clip_hi = [_]f64{};
 pub const elu_alpha = [_]f64{ 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0 };

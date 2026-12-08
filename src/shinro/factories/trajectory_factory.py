@@ -10,6 +10,6 @@ class TrajectoryFactory:
         with open(resolve_config_path(config_path), "rb") as f:
             self.config = tomllib.load(f)
 
-    def create(self, backend: ArrayBackend = None):
+    def create(self, backend: ArrayBackend | None = None):
         cls = _TRAJECTORY_REGISTRY[self.config["type"]]
         return cls.from_config(self.config, backend=backend)

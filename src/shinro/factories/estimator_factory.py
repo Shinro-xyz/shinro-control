@@ -12,9 +12,12 @@ class EstimatorFactory:
         if config_path is not None:
             with open(resolve_config_path(config_path), "rb") as f:
                 config = tomllib.load(f)
-        self.config = config
+        # The check above admits exactly one source, so this only narrows the
+        # Optional for the type checker.
+        assert config is not None
+        self.config: dict = config
 
-    def create(self, backend: ArrayBackend = None, plant=None, derive_model: bool = False):
+    def create(self, backend: ArrayBackend | None = None, plant=None, derive_model: bool = False):
         """Construct the registered estimator from the config.
 
         Args:

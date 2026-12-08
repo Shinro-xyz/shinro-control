@@ -40,7 +40,7 @@ pub const Op = enum {
     cholesky,
     reshape,
     clip,
-    conv1d,
+    conv,
     where_op,
     any,
     copy,

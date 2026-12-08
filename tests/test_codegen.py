@@ -1141,32 +1141,48 @@ class TestTraceBackendJacobian:
             bk.jacobian(lambda v: v, x)
 
 
-class TestConv1dContract:
-    """``samples`` is a shared-filter sample axis, not ONNX's per-group filters.
+class TestConvContract:
+    """``groups`` is torch's groups; ``shared`` is the MPPI sample batch.
 
-    The trap this guards: a reader takes ``samples`` for torch's ``groups`` and
-    hands the op a per-group weight ``(C_out, cin_s*K)``. The two layouts are
-    both valid 2-D matrices, so the shape alone cannot tell them apart — the
-    declared output shape is the second witness, and a disagreement is refused
+    The trap this guards: the two conventions take different weight matrices —
+    ``(cout_g, patch)`` when shared, ``(channel_out, patch)`` grouped — while
+    both are perfectly valid 2-D matrices, so the shape alone cannot tell them
+    apart. The row count is the second witness, and a disagreement is refused
     instead of silently returning a differently grouped tensor.
     """
 
-    def test_per_group_weight_is_refused(self):
+    def test_grouped_weight_gives_each_group_its_own_filter(self):
         g = Graph()
         x = g.input("x", (2, 6))
-        w = g.const(np.ones((2, 2)))  # ONNX intent: C_out=2 rows, cin_s=1, K=2
+        # (C_out=2, cin_g*K=2): channel 0 filters only input channel 0,
+        # channel 1 only input channel 1 — torch's groups, two filters.
+        w = g.const(np.array([[1.0, -1.0], [0.5, 2.0]]))
         b = g.const(np.zeros(2))
-        # declared from ONNX intent: 2 output channels, not samples*rows = 4
-        g.output("y", g.emit("conv1d", [x, w, b], (2, 5), samples=2))
-        with pytest.raises(ValueError, match="runs ONE filter"):
-            interpret(g, {"x": np.ones((2, 6))})
+        g.output("y", g.emit("conv", [x, w, b], (2, 5), kernel_w=2, spatial_w=6, groups=2))
+        out = interpret(g, {"x": np.array([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]])})["y"]
+        # ch0: x0[p]-x0[p+1] = -1 each; ch1: 0.5*x1[p] + 2*x1[p+1] = 45,70,...
+        np.testing.assert_allclose(
+            out,
+            np.array([[-1.0, -1.0, -1.0, -1.0, -1.0], [45.0, 70.0, 95.0, 120.0, 145.0]]),
+        )
 
-    def test_shared_filter_is_one_kernel_for_every_sample(self):
+    def test_shared_filter_is_one_kernel_for_every_group(self):
         g = Graph()
         x = g.input("x", (2, 4))
-        w = g.const(np.array([[1.0, -1.0]]))  # (cout_s=1, cin_s*K=2), shared
+        w = g.const(np.array([[1.0, -1.0]]))  # (cout_g=1, cin_g*K=2), shared
         b = g.const(np.zeros(1))
-        g.output("y", g.emit("conv1d", [x, w, b], (2, 3), samples=2))
-        # identical signals must give identical rows: one filter, two samples
+        g.output("y", g.emit("conv", [x, w, b], (2, 3), kernel_w=2, spatial_w=4, groups=2, shared=True))
+        # identical signals must give identical rows: one filter, two groups
         out = interpret(g, {"x": np.array([[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]])})["y"]
         np.testing.assert_allclose(out, np.array([[-1.0, -1.0, -1.0], [-1.0, -1.0, -1.0]]))
+
+    def test_grouped_weight_refused_for_a_shared_layer(self):
+        g = Graph()
+        x = g.input("x", (2, 6))
+        # channel_out rows where shared=True demands cout_g: the row count is
+        # the only witness, so this must be refused rather than guessed.
+        w = g.const(np.ones((2, 2)))
+        b = g.const(np.zeros(2))
+        g.output("y", g.emit("conv", [x, w, b], (2, 5), kernel_w=2, spatial_w=6, groups=2, shared=True))
+        with pytest.raises(ValueError, match="shared=True"):
+            interpret(g, {"x": np.ones((2, 6))})

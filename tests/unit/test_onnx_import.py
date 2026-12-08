@@ -2231,12 +2231,13 @@ class TestReshapeMinusOne:
 
 
 class TestConv:
-    """ONNX ``Conv`` → the fused ``conv1d`` op.
+    """ONNX ``Conv`` → the fused ``conv`` op.
 
-    The importer folds ONNX's ``(C_out, C_in, 1, K)`` weight into the kernel's
-    torch-style ``(C_out, C_in*K)`` and refuses the shapes the kernel genuinely
-    cannot express (grouped conv with per-group filters, ``SAME_*`` auto
-    padding, asymmetric width padding) instead of approximating them.
+    The importer folds ONNX's ``(C_out, C_in, *kernel)`` weight into the
+    kernel's flat ``(C_out, cin_g * kH * kW)`` rows and refuses the shapes the
+    kernel genuinely cannot express (a 3-D kernel, ``SAME_*`` auto padding,
+    asymmetric width padding) instead of approximating them. ``group > 1`` is
+    expressed as torch's groups: one filter per group, all rows kept.
     """
 
     def test_cross_correlation_with_padding(self, tmp_path):
@@ -2253,7 +2254,7 @@ class TestConv:
             tmp_path,
         )
         cg = import_onnx_policy(path)
-        assert "conv1d" in _op_names(cg)
+        assert "conv" in _op_names(cg)
         # A true convolution would flip the kernel and give x[p+1] - x[p-1].
         got = _run(cg, np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
         np.testing.assert_allclose(got.ravel(), np.array([-1.5] * 5 + [5.5]), atol=1e-12)
@@ -2281,21 +2282,30 @@ class TestConv:
         expected = np.concatenate([np.full(5, -1.5), [5.5], np.arange(6) + 0.5])
         np.testing.assert_allclose(got.ravel(), expected, atol=1e-12)
 
-    def test_grouped_conv_rejected(self, tmp_path):
+    def test_grouped_conv_maps_to_groups(self, tmp_path):
         from onnx import helper
 
-        # ONNX group conv stores a distinct filter per group; the VM's `groups`
-        # axis shares one filter across groups, so this must be refused.
+        # ONNX group conv stores a distinct filter per group. The kernel's
+        # torch-style `groups` axis does exactly that (rows == channel_out),
+        # so this must import as groups=2, shared=False — NOT be refused.
         w = np.array([[[[1.0]]], [[[1.0]]]], dtype=np.float32)
         path = _save(
-            [helper.make_node("Conv", ["state", "w"], ["y"], group=2)],
+            [
+                helper.make_node("Conv", ["state", "w"], ["c"], group=2),
+                helper.make_node("Reshape", ["c", "flat"], ["y"]),
+            ],
             [_vi("state", [None, 2])],
-            [_vi("y", [None, 2, 1, 1])],
-            [_init("w", w)],
+            [_vi("y", [None, 2])],
+            [_init("w", w), _int_init("flat", [-1])],
             tmp_path,
         )
-        with pytest.raises(NotImplementedError, match="group=2"):
-            import_onnx_policy(path)
+        cg = import_onnx_policy(path)
+        node = next(n for n in cg.graph.nodes if n.op == "conv")
+        assert node.attrs["groups"] == 2
+        assert node.attrs["shared"] is False
+        # channel-major rows: one per output channel, both groups present
+        got = _run(cg, np.array([1.0, 2.0])).ravel()
+        np.testing.assert_allclose(got, np.array([1.0, 2.0]), atol=1e-12)
 
     def test_auto_pad_rejected(self, tmp_path):
         from onnx import helper
