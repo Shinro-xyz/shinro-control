@@ -276,6 +276,87 @@ def _build_mpc_graph():
     )
 
 
+def _build_pool_graph():
+    """Every geometry path the fused ``pool`` kernel distinguishes.
+
+    One named output per cell so the ``.so`` and ``interpret()`` can be compared
+    cell by cell: max and average, both average divisors, ``ceil_mode`` changing
+    the derived extent, dilated taps, stride on a multi-channel signal, a padded
+    2-D window, the 2-D strided window, and the global case (kernel == extent).
+    Pooling has one operand, so the cells read a small set of shared ports.
+    """
+    g = Graph()
+    outs = {}
+
+    x7 = g.input("pl_x7", (7,))
+    x8 = g.input("pl_x8", (8,))
+    x36 = g.input("pl_x36", (3, 6))
+    x215 = g.input("pl_x215", (2, 15))
+    x116 = g.input("pl_x116", (1, 16))
+    x212 = g.input("pl_x212", (2, 12))
+    x118 = g.input("pl_x118", (1, 18))
+
+    # L=7, K=3 -> 5; padded+strided (7+2-3)/2+1 = 4
+    outs["1d_max"] = g.emit("pool", [x7], (5,), kernel_w=3, spatial_w=7)
+    outs["1d_avg"] = g.emit("pool", [x7], (5,), kernel_w=3, spatial_w=7, average=True)
+    # A 1-D operand declares a 1-D result (the vec contract): (4,), not (1, 4) —
+    # the oracle ravels both sides, so a rank lie here would sail through.
+    outs["1d_pad_stride"] = g.emit(
+        "pool", [x7], (4,), kernel_w=3, spatial_w=7, pad_w=1, stride_w=2, average=True
+    )
+    # the divisor the flag picks, on the same padded window
+    outs["1d_count_include_pad"] = g.emit(
+        "pool", [x7], (7,), kernel_w=3, spatial_w=7, pad_w=1, average=True, count_include_pad=True
+    )
+    # dilated taps: (8 - 5)/1 + 1 = 4
+    outs["1d_dilated"] = g.emit("pool", [x8], (4,), kernel_w=3, spatial_w=8, dilation_w=2)
+    # ceil: floor((8-3)/2)+1 = 3, ceil rounds to 4 — the only 1-D cell where they differ
+    outs["1d_ceil"] = g.emit("pool", [x8], (4,), kernel_w=3, spatial_w=8, stride_w=2, ceil_mode=True)
+    outs["1d_3ch_max"] = g.emit("pool", [x36], (3, 3), kernel_w=2, spatial_w=6, stride_w=2)
+    # pad 1 makes the cip flag bite: (6 + 2 - 3)/2 + 1 = 3 positions still, but
+    # the end windows now sit on the pad, so the two divisors actually differ.
+    outs["1d_3ch_avg"] = g.emit(
+        "pool", [x36], (3, 3), kernel_w=3, spatial_w=6, pad_w=1, stride_w=2, average=True, count_include_pad=True
+    )
+    # 3x5 image, 3x3 window, pad 1 -> 3x5
+    outs["2d_max_pad"] = g.emit(
+        "pool", [x215], (2, 15), kernel_h=3, kernel_w=3, spatial_h=3, spatial_w=5, pad_h=1, pad_w=1
+    )
+    outs["2d_avg_pad"] = g.emit(
+        "pool", [x215], (2, 15), kernel_h=3, kernel_w=3, spatial_h=3, spatial_w=5,
+        pad_h=1, pad_w=1, average=True,
+    )
+    # 4x4 image, 2x2 window, stride 2 -> 2x2
+    outs["2d_stride"] = g.emit(
+        "pool", [x116], (1, 4), kernel_h=2, kernel_w=2, spatial_h=4, spatial_w=4, stride_h=2, stride_w=2
+    )
+    # global average: kernel == extent -> one position per channel
+    outs["global_avg"] = g.emit(
+        "pool", [x116], (1, 1), kernel_h=4, kernel_w=4, spatial_h=4, spatial_w=4, average=True
+    )
+    # 3x6 image, 2x2 window dilated on the width axis: span 3 -> 4 columns,
+    # height untouched -> 2 rows, so 8 positions
+    outs["2d_dilated"] = g.emit(
+        "pool", [x118], (1, 8), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=6,
+        dilation_w=2,
+    )
+    # 3x4 image, 2x2 window, stride 2, ceil -> 2x2
+    outs["2d_ceil"] = g.emit(
+        "pool", [x212], (2, 4), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=4,
+        stride_h=2, stride_w=2, ceil_mode=True, average=True,
+    )
+
+    for name, src in outs.items():
+        g.output(name, src)
+    return ComposedGraph(
+        graph=g,
+        inputs=["pl_x7", "pl_x8", "pl_x36", "pl_x215", "pl_x116", "pl_x212", "pl_x118"],
+        outputs=list(outs),
+        state_inputs=[],
+        state_outputs=[],
+    )
+
+
 def _build_pid_composed_graph():
     """KF + PID (with output_limits) composed graph.
 
@@ -581,6 +662,13 @@ def conv_so(tmp_path_factory):
     """Build a dedicated .so for the conv cell graph (its own graph_data.zig)."""
     d = tmp_path_factory.mktemp("zig-build-conv")
     return _build_so(_build_conv_graph(), d, graph_path=d / "graph_data.zig")
+
+
+@pytest.fixture(scope="module")
+def pool_so(tmp_path_factory):
+    """Build a dedicated .so for the pool cell graph (its own graph_data.zig)."""
+    d = tmp_path_factory.mktemp("zig-build-pool")
+    return _build_so(_build_pool_graph(), d, graph_path=d / "graph_data.zig")
 
 
 @pytest.fixture(scope="session")
@@ -1391,6 +1479,34 @@ class TestLoweredOpsOracle:
                     assert np.array_equal(got, expected), f"op {name} diverged: got {got}, expected {expected}"
 
 
+def _assert_cells_match(lib, cg, rng, make_feed, label):
+    """Step the lowered .so once and compare every output cell to interpret().
+
+    Shared by the conv and pool oracles — the packing, the offset walk and the
+    tolerance are one place to edit, so a third kernel oracle inherits them
+    instead of copying a third variant of this loop.
+    """
+    n_out, n_state = output_split(cg)
+    assert n_state == 0
+    feed = make_feed(rng)
+    inputs = pack_arrays(cg, feed)
+    out, _ = step_so(lib, inputs, n_out, n_state)
+
+    traced = interpret(cg.graph, feed)
+    off = 0
+    for name in cg.outputs:
+        expected = np.asarray(traced[name]).ravel()
+        got = out[off : off + expected.size]
+        off += expected.size
+        np.testing.assert_allclose(
+            got,
+            expected,
+            rtol=1e-12,
+            atol=1e-13,
+            err_msg=f"{label} cell {name!r} diverged: got {got}, expected {expected}",
+        )
+
+
 class TestConvOracle:
     """The fused conv kernel matches the numpy interpreter cell by cell.
 
@@ -1403,33 +1519,48 @@ class TestConvOracle:
     def test_conv_matches_interpreter(self, conv_so):
         lib, cg = conv_so
         rng = np.random.default_rng(5)
-        n_out, n_state = output_split(cg)
-        assert n_state == 0
 
-        for _ in range(10):
-            feed = {
+        def feed(rng):
+            return {
                 "cv_x5": rng.normal(0.0, 1.0, (5,)),
                 "cv_x8": rng.normal(0.0, 1.0, (8,)),
                 "cv_x26": rng.normal(0.0, 1.0, (2, 6)),
                 "cv_x16": rng.normal(0.0, 1.0, (1, 6)),
                 "cv_x2d": rng.normal(0.0, 1.0, (2, 12)),
             }
-            inputs = pack_arrays(cg, feed)
-            out, _ = step_so(lib, inputs, n_out, n_state)
 
-            traced = interpret(cg.graph, feed)
-            off = 0
-            for name in cg.outputs:
-                expected = np.asarray(traced[name]).ravel()
-                got = out[off : off + expected.size]
-                off += expected.size
-                np.testing.assert_allclose(
-                    got,
-                    expected,
-                    rtol=1e-12,
-                    atol=1e-13,
-                    err_msg=f"conv cell {name!r} diverged: got {got}, expected {expected}",
-                )
+        for _ in range(10):
+            _assert_cells_match(lib, cg, rng, feed, "conv")
+
+
+class TestPoolOracle:
+    """The fused pool kernel matches the numpy interpreter cell by cell.
+
+    Unlike conv's, this agreement is effectively exact: the kernel reduces the
+    window taps sequentially and the handler sums the same taps through numpy's
+    pairwise reduction, but max and the small integer-valued counts here land on
+    identical floats. The tolerance stays at conv's level anyway — divisor
+    rounding in the average cells is the only place a 1-ulp difference could
+    legitimately appear.
+    """
+
+    def test_pool_matches_interpreter(self, pool_so):
+        lib, cg = pool_so
+        rng = np.random.default_rng(11)
+
+        def feed(rng):
+            return {
+                "pl_x7": rng.normal(0.0, 1.0, (7,)),
+                "pl_x8": rng.normal(0.0, 1.0, (8,)),
+                "pl_x36": rng.normal(0.0, 1.0, (3, 6)),
+                "pl_x215": rng.normal(0.0, 1.0, (2, 15)),
+                "pl_x116": rng.normal(0.0, 1.0, (1, 16)),
+                "pl_x212": rng.normal(0.0, 1.0, (2, 12)),
+                "pl_x118": rng.normal(0.0, 1.0, (1, 18)),
+            }
+
+        for _ in range(10):
+            _assert_cells_match(lib, cg, rng, feed, "pool")
 
 
 class TestSmcOracle:

@@ -2320,3 +2320,235 @@ class TestConv:
         )
         with pytest.raises(NotImplementedError, match="auto_pad"):
             import_onnx_policy(path)
+
+
+class TestPool:
+    """ONNX pooling → the fused ``pool`` op.
+
+    ``MaxPool``/``AveragePool``/``GlobalAveragePool``/``GlobalMaxPool`` map onto
+    one node whose reducer, divisor and extent rounding are node attributes.
+    The images arrive as a declared ``(N, C, H, W)`` input — pooling has no
+    weight to take the channel count from, so the split must be declared — and
+    a 1-D pool is the ``h = 1`` case on a flat port. Attributes the kernel
+    genuinely cannot express (``auto_pad``, ``storage_order``, asymmetric pads,
+    ``count_include_pad`` on a max, rank-3 windows) are refused by name.
+    """
+
+    def test_max_pool_2d_on_image_port(self, tmp_path):
+        from onnx import helper
+
+        obs = np.array([[[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]]])
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[2, 2], strides=[1, 1])],
+            [_vi("state", [1, 1, 3, 3])],
+            [_vi("y", [None, 4])],
+            [],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=9)
+        assert "pool" in _op_names(cg)
+        node = next(n for n in cg.graph.nodes if n.op == "pool")
+        assert node.attrs["kernel_h"] == 2 and node.attrs["spatial_h"] == 3
+        # 2x2 windows stride 1 over a 3x3 (2 starts per axis):
+        # [max(1,2,4,5), max(2,3,5,6), max(4,5,7,8), max(5,6,8,9)] = [5, 6, 8, 9]
+        np.testing.assert_allclose(_run(cg, obs.ravel()).ravel(), [5.0, 6.0, 8.0, 9.0], atol=1e-12)
+
+    @pytest.mark.parametrize("cip", [0, 1])
+    def test_average_pool_padded_divisors(self, tmp_path, cip):
+        from onnx import helper
+
+        # 1x4 signal, 3-window, pad 1: sum/2 (real-image window) or sum/3 (padded).
+        # A kernel_shape with one entry has one spatial axis, so ONNX pads is
+        # [begin, end] — two entries.
+        obs = np.array([[[[1.0, 3.0, 2.0, 4.0]]]])
+        path = _save(
+            [helper.make_node("AveragePool", ["state"], ["y"], kernel_shape=[3],
+                              pads=[1, 1], count_include_pad=cip)],
+            [_vi("state", [1, 1, 4])],
+            [_vi("y", [None, 1, 4])],
+            [],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=4)
+        node = next(n for n in cg.graph.nodes if n.op == "pool")
+        assert node.attrs["average"] is True
+        assert node.attrs["count_include_pad"] is bool(cip)
+        # windows [1,3] [1,3,2] [3,2,4] [2,4] -> sums 4, 6, 9, 6
+        want = [4 / 2, 6 / 3, 9 / 3, 6 / 2] if not cip else [4 / 3, 6 / 3, 9 / 3, 6 / 3]
+        np.testing.assert_allclose(_run(cg, obs.ravel()).ravel(), want, atol=1e-12)
+
+    def test_ceil_mode_rounds_the_extent(self, tmp_path):
+        from onnx import helper
+
+        # L=6, K=3, stride 2: floor gives 2 windows, ceil_mode gives 3 — the
+        # third one reads the (zero/−inf) pad, so the extent itself must move.
+        obs = np.array([[[[1.0, 3.0, 2.0, 4.0, 0.0, 5.0]]]])
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[3], strides=[2], ceil_mode=1)],
+            [_vi("state", [1, 1, 1, 6])],
+            [_vi("y", [None, 1, 3])],
+            [],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=6)
+        node = next(n for n in cg.graph.nodes if n.op == "pool")
+        assert node.attrs["ceil_mode"] is True
+        # windows (start s=0,2,4): [1,3,2]->3 [2,4,0]->4 [0,5,pad]->5
+        np.testing.assert_allclose(_run(cg, obs.ravel()).ravel(), [3.0, 4.0, 5.0], atol=1e-12)
+
+    @pytest.mark.parametrize("op,expected", [("GlobalAveragePool", 5.0), ("GlobalMaxPool", 9.0)])
+    def test_global_pools_reduce_the_whole_extent(self, tmp_path, op, expected):
+        from onnx import helper
+
+        obs = np.arange(1.0, 10.0).reshape(1, 1, 3, 3)
+        path = _save(
+            [helper.make_node(op, ["state"], ["y"])],
+            [_vi("state", [1, 1, 3, 3])],
+            [_vi("y", [None, 1, 1])],
+            [],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=9)
+        node = next(n for n in cg.graph.nodes if n.op == "pool")
+        # the window is the recorded extent, so the global op needs no attribute
+        assert node.attrs["kernel_h"] == 3 and node.attrs["kernel_w"] == 3
+        assert node.attrs["average"] is (op == "GlobalAveragePool")
+        np.testing.assert_allclose(_run(cg, obs.ravel()).ravel(), [expected], atol=1e-12)
+
+    def test_pool_1d_is_the_unit_height_case(self, tmp_path):
+        from onnx import helper
+
+        obs = np.array([[[[1.0, 3.0, 2.0, 4.0]]]])
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[3])],
+            [_vi("state", [1, 1, 1, 4])],
+            [_vi("y", [None, 1, 2])],
+            [],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=4)
+        node = next(n for n in cg.graph.nodes if n.op == "pool")
+        # kH = 1 with an untouched height axis: the 1-D collapse, not a new rank
+        assert node.attrs["kernel_h"] == 1 and node.attrs["spatial_h"] == 1
+        np.testing.assert_allclose(_run(cg, obs.ravel()).ravel(), [3.0, 4.0], atol=1e-12)
+
+    def test_conv_then_pool_extents_flow(self, tmp_path):
+        from onnx import helper
+
+        # conv records (H, W); the pool must inherit them, or a flat (C, H*W)
+        # operand cannot state its split and the chain breaks right there.
+        obs = np.arange(1.0, 25.0).reshape(1, 2, 3, 4)
+        w = np.ones((1, 2, 2, 2), dtype=np.float32)  # out = sum of each 2x2 patch
+        path = _save(
+            [
+                helper.make_node("Conv", ["state", "w"], ["c"]),
+                helper.make_node("MaxPool", ["c"], ["y"], kernel_shape=[2, 2], strides=[2, 2]),
+            ],
+            [_vi("state", [1, 2, 3, 4])],
+            [_vi("y", [None, 1, 1, 1])],
+            [_init("w", w)],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, n_x=24)
+        assert _op_names(cg).count("pool") == 1
+        # conv over 2x2 patches: h_out=2, w_out=3 -> pool 2x2 s2 -> 1x1
+        got = _run(cg, obs.ravel())
+        # manual: conv patch sums then max of the 2x2 block of patch sums
+        patch = np.zeros((1, 2, 3))
+        for i in range(2):
+            for j in range(3):
+                patch[0, i, j] = obs[0, :, i : i + 2, j : j + 2].sum()
+        np.testing.assert_allclose(got.ravel(), [patch[0, :2, :2].max()], atol=1e-12)
+
+    @pytest.mark.parametrize(
+        "node_factory,match",
+        [
+            (lambda: {"auto_pad": "SAME_UPPER"}, "auto_pad"),
+            (lambda: {"storage_order": 1}, "storage_order"),
+            (lambda: {"count_include_pad": 1}, "count_include_pad"),
+        ],
+        ids=["auto_pad", "storage_order", "cip_on_max"],
+    )
+    def test_unsupported_attributes_refused(self, tmp_path, node_factory, match):
+        from onnx import helper
+
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[2, 2], **node_factory())],
+            [_vi("state", [1, 1, 3, 3])],
+            [_vi("y", [None, 4])],
+            [],
+            tmp_path,
+        )
+        with pytest.raises((NotImplementedError, ValueError), match=match):
+            import_onnx_policy(path, n_x=9)
+
+    def test_asymmetric_pads_refused(self, tmp_path):
+        from onnx import helper
+
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[2, 2], pads=[0, 0, 1, 1])],
+            [_vi("state", [1, 1, 3, 3])],
+            [_vi("y", [None, 4])],
+            [],
+            tmp_path,
+        )
+        with pytest.raises(ValueError, match="asymmetric"):
+            import_onnx_policy(path, n_x=9)
+
+    def test_rank3_window_refused(self, tmp_path):
+        from onnx import helper
+
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[2, 2, 2])],
+            [_vi("state", [1, 1, 3, 3])],
+            [_vi("y", [None, 1])],
+            [],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="rank-3"):
+            import_onnx_policy(path, n_x=9)
+
+    def test_2d_pool_needs_declared_extents(self, tmp_path):
+        from onnx import helper
+
+        # A flat 24-value port with no (N, C, H, W) declaration: 4x6 and 6x4 are
+        # both 24 values, so the split cannot be guessed — refused, not guessed.
+        path = _save(
+            [helper.make_node("MaxPool", ["state"], ["y"], kernel_shape=[2, 2])],
+            [_vi("state", [None, 24])],
+            [_vi("y", [None, 11])],
+            [],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="height and width"):
+            import_onnx_policy(path, n_x=24)
+
+
+class TestDeclaredObs:
+    """``_declared_obs``: a declaration shape -> (n_obs, extents), pinned.
+
+    The gate caught two regressions in this function from opposite directions:
+    the \"strip every leading 1\" walk read a single-channel ``(1, 1, H, W)`` as
+    flat, and a rank-4-only batch drop regressed ``((1, 1, C, H, W))``. The
+    matrix below pins every axis arrangement an exporter actually produces.
+    """
+
+    @pytest.mark.parametrize(
+        "shape,want",
+        [
+            ((1, 24), (24, None)),  # flat (N, n_obs)
+            ((24,), (24, None)),  # batch already dropped
+            ((1, 2, 3, 4), (24, (3, 4))),  # standard NCHW
+            ((0, 2, 3, 4), (24, (3, 4))),  # symbolic batch
+            ((1, 1, 3, 3), (9, (3, 3))),  # single-channel frame (the old bug)
+            ((1, 1, 3, 3, 3), (27, (3, 3))),  # surplus leading axes (the gate's case)
+            ((1, 3, 3), (9, (3, 3))),  # (C, H, W) with C = 1
+            ((1, 1, 4), (4, (1, 4))),  # 1-D signal spelled as a frame
+            ((-1, 3, 4), (None, None)),  # symbolic inside an image -> unknown
+            ((-1, -1, 3, 4), (None, None)),
+        ],
+    )
+    def test_declaration_shapes(self, shape, want):
+        from shinro.codegen.onnx_import import _declared_obs
+
+        assert tuple(_declared_obs(_vi("x", list(shape)))) == tuple(want)
