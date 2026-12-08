@@ -1,28 +1,50 @@
-// runtime/conv.zig — 1-D convolution as a comptime namespace over the shared
+// runtime/conv.zig — 2-D convolution as a comptime namespace over the shared
 // linalg kernels. One composition: im2col (the window matrix) → la.gemm (the
 // contraction) → channel-major copy-out. No state, no allocation; every geometry
 // parameter is comptime and every derived length is stated once.
 //
+// A 1-D convolution is the same computation with a unit height axis. `Conv1d`
+// below is a config translation into `Conv2d` — not a second implementation —
+// and the collapse is exact rather than approximate: with h_in = kernel_h = 1 and
+// a trivial height stride/pad/dilation, h_out = 1, so spatial_out = w_out (the old
+// l_out), patch_len = cin_s*K (the old taps) and spatial_in = l_in. The existing
+// 1-D cells are therefore the regression net for the collapse itself.
+//
 // Layout contract, which is why im2col is position-major: gemm's `a` operand is
-// fixed f64 and its `b` operand carries the weight dtype, so the signal matrix
-// has to be `A` (m = l_out) and the weight stays in gemm's `TB` slot — that is
+// fixed f64 and its `b` operand carries the weight dtype, so the signal matrix has
+// to be `A` (m = spatial_out) and the weight stays in gemm's `TB` slot — that is
 // what lets an f32 weight blob skip an f64 copy.
+//
+// Flatness: the lowered VM is a 1-D/2-D machine (lower_zig refuses rank-3+ node
+// shapes), so a tensor is (channel_in, h_in*w_in) row-major with the h axis
+// outermost — ONNX's NCHW order with the batch axis dropped. The flattening loses
+// which axis is which (a 4x6 and a 6x4 image are both 24 f64, and with a square
+// kernel and stride they even produce the same output length while computing
+// different sums), so both extents are declared by the node and pinned by the
+// caller against traced shapes.
 //
 // `samples` is NOT ONNX/PyTorch's `groups`. There, `groups` partitions channels
 // and gives every group its own filter (groups == C_in == C_out is depthwise
 // conv). Here `samples` partitions channels and runs ONE filter over every
 // partition: N independent signals through the same kernel, which is what an
 // MPPI rollout batch needs and what keeps the weight blob from growing with N.
-// The two conventions are not interchangeable, so the name deliberately differs.
+// The two conventions are not interchangeable, so the name deliberately differs
+// and the VM's arm refuses a per-group weight at compile time.
+//
+// The im2col scratch is caller-provided rather than a local: a 224x224 stem with
+// cin_s = 3 and a 3x3 kernel is 1.33M f64 (10.6 MB), and 113 MB at cin_s = 32,
+// neither of which fits a stack frame. The VM owns one container-scope buffer
+// sized to the largest conv node in the graph.
 
 const std = @import("std");
 const la = @import("linalg.zig");
 
-/// Geometry for `Conv1d`. `channel_in`/`channel_out` are totals; the kernel works
-/// one sample at a time (`cin_s`/`cout_s`), and the single weight of shape
-/// `(cout_s, cin_s*kernel)` is shared by every sample, so the weight blob does
-/// not grow with `samples`.
-pub const ConvConfig = struct {
+/// Geometry for `Conv1d` — the 1-D spelling of `Conv2dConfig`, translated by
+/// `Conv1d` at the bottom of this file. `channel_in`/`channel_out` are totals; the
+/// kernel works one sample at a time (`cin_s`/`cout_s`), and the single weight of
+/// shape `(cout_s, cin_s*kernel)` is shared by every sample, so the weight blob
+/// does not grow with `samples`.
+pub const Conv1dConfig = struct {
     channel_in: usize,
     kernel: usize,
     channel_out: usize,
@@ -35,71 +57,156 @@ pub const ConvConfig = struct {
     samples: usize = 1,
 };
 
-pub fn Conv1d(comptime cfg: ConvConfig) type {
+/// Geometry for `Conv2d`. Per-axis fields are `[2]usize` with the outer axis (h)
+/// first, matching both the flat image layout `(channel_in, h_in*w_in)` and the
+/// numpy oracle's `(C, H, W)` window order.
+pub const Conv2dConfig = struct {
+    channel_in: usize,
+    channel_out: usize,
+    /// Taps per axis: `.{ kernel_h, kernel_w }`.
+    kernel: [2]usize,
+    /// Input extent per axis: `.{ h_in, w_in }`. Deliberately not `l_in`: in
+    /// `Conv1dConfig` that name is a scalar signal length, and the two shapes must
+    /// not share a spelling.
+    in_shape: [2]usize,
+    stride: [2]usize = .{ 1, 1 },
+    /// Symmetric zero padding per axis.
+    pad: [2]usize = .{ 0, 0 },
+    dilation: [2]usize = .{ 1, 1 },
+    /// Independent channel groups sharing one filter — a sample/batch axis, not
+    /// ONNX's per-group-filter axis. `1` is a plain convolution.
+    samples: usize = 1,
+};
+
+pub fn Conv2d(comptime cfg: Conv2dConfig) type {
+    const axis_names = [2][]const u8{ "h", "w" };
     comptime {
-        if (cfg.stride == 0 or cfg.dilation == 0)
-            @compileError("conv1d: stride/dilation must be >= 1");
-        if (cfg.samples == 0 or cfg.channel_in % cfg.samples != 0 or cfg.channel_out % cfg.samples != 0)
-            @compileError("conv1d: cin and cout must be divisible by samples");
-        // Before the geometry check below: `kernel - 1` underflows in usize when
-        // kernel is 0, which would surface as "operation caused overflow" instead
-        // of a sentence.
-        if (cfg.kernel == 0) @compileError("conv1d: kernel must be >= 1");
         if (cfg.channel_in == 0 or cfg.channel_out == 0)
-            @compileError("conv1d: channel counts must be >= 1");
-        if (cfg.l_in + 2 * cfg.pad < cfg.dilation * (cfg.kernel - 1) + 1)
-            @compileError("conv1d: kernel wider than the padded signal");
+            @compileError("conv: channel counts must be >= 1");
+        if (cfg.samples == 0 or cfg.channel_in % cfg.samples != 0 or cfg.channel_out % cfg.samples != 0)
+            @compileError("conv: channel_in and channel_out must be divisible by samples");
+        for (0..2) |a| {
+            // Kernel first: `kernel - 1` underflows in usize when it is 0, which
+            // would surface as "operation caused overflow" instead of a sentence.
+            if (cfg.kernel[a] == 0)
+                @compileError(std.fmt.comptimePrint("conv: kernel_{s} must be >= 1", .{axis_names[a]}));
+            if (cfg.stride[a] == 0)
+                @compileError(std.fmt.comptimePrint("conv: stride_{s} must be >= 1", .{axis_names[a]}));
+            if (cfg.dilation[a] == 0)
+                @compileError(std.fmt.comptimePrint("conv: dilation_{s} must be >= 1", .{axis_names[a]}));
+            if (cfg.in_shape[a] == 0)
+                @compileError(std.fmt.comptimePrint(
+                    "conv: {s}_in must be >= 1 — the flat operand carries h_in*w_in only, so the " ++
+                        "node must declare both extents (a 1-D signal says h_in = 1)",
+                    .{axis_names[a]},
+                ));
+            if (cfg.in_shape[a] + 2 * cfg.pad[a] < cfg.dilation[a] * (cfg.kernel[a] - 1) + 1)
+                @compileError(std.fmt.comptimePrint(
+                    "conv: kernel_{s} {d} does not fit the padded extent {d}",
+                    .{ axis_names[a], cfg.kernel[a], cfg.in_shape[a] + 2 * cfg.pad[a] },
+                ));
+        }
     }
 
     return struct {
         pub const samples = cfg.samples;
-        pub const kernel = cfg.kernel;
-        pub const channel_out = cfg.channel_out;
         pub const channel_in = cfg.channel_in;
+        pub const channel_out = cfg.channel_out;
+        pub const kernel = cfg.kernel;
+        pub const in_shape = cfg.in_shape;
+        pub const stride = cfg.stride;
         pub const pad = cfg.pad;
         pub const dilation = cfg.dilation;
-        pub const l_in = cfg.l_in;
-        pub const stride = cfg.stride;
 
-        /// The one place the output length is computed. A window that does not fit
-        /// the padded signal is rejected by the comptime gate above, so this cannot
-        /// underflow.
-        pub const l_out: usize = (l_in + 2 * pad - dilation * (kernel - 1) - 1) / stride + 1;
+        pub const h_in = in_shape[0];
+        pub const w_in = in_shape[1];
 
-        /// Channels per sample; the kernel works one sample at a time.
+        /// Output extents — the one place they are computed. A window that does not
+        /// fit the padded extent is rejected by the comptime gate above, so neither
+        /// can underflow.
+        pub const h_out: usize = ((h_in + 2 * pad[0] - dilation[0] * (kernel[0] - 1) - 1) / stride[0]) + 1;
+        pub const w_out: usize = ((w_in + 2 * pad[1] - dilation[1] * (kernel[1] - 1) - 1) / stride[1]) + 1;
+
+        /// Output positions per partition: gemm's `m`, and the flat length of one
+        /// output channel. This is the single name for that length — a 1-D output
+        /// is the h_out == 1 case, not a differently-named quantity.
+        pub const spatial_out = h_out * w_out;
+
+        /// Channels per partition; the kernel works one partition at a time.
         pub const cin_s = channel_in / samples;
         pub const cout_s = channel_out / samples;
 
-        /// Materialize the im2col window matrix for **one sample**:
+        /// Input values per channel — the flat extent of the `(channel_in, ...)`
+        /// operand.
+        pub const spatial_in = h_in * w_in;
+
+        /// Taps contracted per output position: gemm's `k`. This is also the
+        /// row length of the folded weight, `(cout_s, patch_len)`.
+        pub const patch_len = kernel[0] * kernel[1] * cin_s;
+
+        /// Elements of the window matrix for one partition — the size the VM's
+        /// container-scope scratch must hold.
+        pub const cols_len = spatial_out * patch_len;
+
+        /// Materialize the im2col window matrix for **one partition** into `cols`:
         ///
-        ///     cols[p][c*kernel + j] = x[c][p*stride - pad + j*dilation]   (0.0 outside [0, l_in))
+        ///     cols[py*w_out + px][c*patch_len + ky*kernel_w + kx]
+        ///         = x[c][py*stride_h - pad_h + ky*dilation_h][px*stride_w - pad_w + kx*dilation_w]
         ///
-        /// `x` is one sample's signal, `(cin_s, l_in)` row-major. The output is
-        /// `(l_out, cin_s*kernel)` and deliberately **position-major**: that is
-        /// gemm's `A` operand (m = l_out), which keeps a possibly-f32 weight in
-        /// gemm's `TB` slot instead of forcing an f64 copy of it.
-        pub fn im2col(x: []const f64) [l_out * cin_s * kernel]f64 {
-            var cols: [l_out * cin_s * kernel]f64 = undefined;
-            for (0..l_out) |p| {
-                const lo: isize = @as(isize, @intCast(p * stride)) - @as(isize, @intCast(pad));
-                const base = p * (cin_s * kernel);
-                for (0..cin_s) |c| {
-                    for (0..kernel) |k| {
-                        const t = lo + @as(isize, @intCast(k * dilation));
-                        cols[base + c * kernel + k] = if (t < 0 or t >= @as(isize, @intCast(l_in))) 0.0 else x[c * l_in + @as(usize, @intCast(t))];
+        /// with 0.0 wherever either coordinate falls outside the image, and taps
+        /// enumerated `ky*kernel_w + kx` — row-major over (h, w), which is what makes
+        /// the weight fold `(C_out, C_in, kH, kW) → (cout_s, patch_len)` line up with
+        /// the columns. `x` is one partition's image, `(cin_s, spatial_in)`
+        /// row-major.
+        ///
+        /// The output is deliberately **position-major**: that is gemm's `A` operand
+        /// (m = spatial_out), which keeps a possibly-f32 weight in gemm's `TB` slot
+        /// instead of forcing an f64 copy of it.
+        ///
+        /// The row bounds check is hoisted out of the inner loop: a tap row landing
+        /// in the padding zeroes its whole `kernel_w` run, so the inner loop carries
+        /// one comparison per tap rather than two. At `kernel_h == 1` (a 1-D
+        /// convolution) both loops are trip-count 1 and the whole walk folds to the
+        /// one-dimensional one.
+        pub fn im2col(x: []const f64, cols: *[cols_len]f64) void {
+            const h_in_i: isize = @intCast(h_in);
+            const w_in_i: isize = @intCast(w_in);
+            for (0..h_out) |py| {
+                const y0: isize = @as(isize, @intCast(py * stride[0])) - @as(isize, @intCast(pad[0]));
+                for (0..w_out) |px| {
+                    const x0: isize = @as(isize, @intCast(px * stride[1])) - @as(isize, @intCast(pad[1]));
+                    const base = (py * w_out + px) * patch_len;
+                    for (0..cin_s) |c| {
+                        const plane = c * spatial_in;
+                        for (0..kernel[0]) |ky| {
+                            const ky_row = y0 + @as(isize, @intCast(ky * dilation[0]));
+                            const krow = base + c * kernel[0] * kernel[1] + ky * kernel[1];
+                            if (ky_row < 0 or ky_row >= h_in_i) {
+                                for (0..kernel[1]) |kx| cols[krow + kx] = 0.0;
+                            } else {
+                                const row = plane + @as(usize, @intCast(ky_row)) * w_in;
+                                for (0..kernel[1]) |kx| {
+                                    const kx_col = x0 + @as(isize, @intCast(kx * dilation[1]));
+                                    cols[krow + kx] = if (kx_col < 0 or kx_col >= w_in_i)
+                                        0.0
+                                    else
+                                        x[row + @as(usize, @intCast(kx_col))];
+                                }
+                            }
+                        }
                     }
                 }
             }
-            return cols;
         }
 
-        /// One sample: im2col → gemm → channel-major copy-out.
+        /// One partition: im2col → gemm → channel-major copy-out.
         ///
-        /// gemm gives `out[p][o] = Σ_cols cols[p][·]·w[o][·] + bias[o]` via
-        /// `m = l_out, n = cout_s, transB = true`; the bias rides gemm's
+        /// gemm gives `r[p][o] = Σ_cols cols[p][·]·w[o][·] + bias[o]` via
+        /// `m = spatial_out, n = cout_s, transB = true`; the bias rides gemm's
         /// `c_len == n` row case, i.e. exactly one value per output channel. The
         /// result is position-major, so the copy-out transposes it back to the
-        /// graph's `(cout_s, l_out)` contract.
+        /// graph's `(cout_s, spatial_out)` contract — that transpose is the line
+        /// that silently wrote every output channel onto row 0 when it was wrong.
         ///
         /// `w` is the *shared* weight: the caller passes the same slice for every
         /// sample, which is the whole point of the `samples` axis.
@@ -109,30 +216,31 @@ pub fn Conv1d(comptime cfg: ConvConfig) type {
             w: []const TB,
             b: []const f64,
             comptime bias_len: usize,
-        ) [cout_s * l_out]f64 {
+            cols: *[cols_len]f64,
+        ) [cout_s * spatial_out]f64 {
             comptime {
                 if (bias_len != 1 and bias_len != cout_s)
-                    @compileError("conv1d: per-sample bias must be (cout_s,) or a scalar");
+                    @compileError("conv: per-sample bias must be (cout_s,) or a scalar");
             }
-            const cols = im2col(x);
+            im2col(x, cols);
             const r = la.gemm(
-                l_out,
-                cin_s * kernel,
+                spatial_out,
+                patch_len,
                 cout_s,
                 1.0,
                 1.0,
                 true,
                 TB,
-                &cols,
+                cols,
                 w,
                 b,
                 if (bias_len == 1) 1 else cout_s,
             );
 
-            var out: [cout_s * l_out]f64 = undefined;
-            for (0..l_out) |j| {
+            var out: [cout_s * spatial_out]f64 = undefined;
+            for (0..spatial_out) |j| {
                 for (0..cout_s) |o| {
-                    out[o * l_out + j] = r[j * cout_s + o];
+                    out[o * spatial_out + j] = r[j * cout_s + o];
                 }
             }
             return out;
@@ -149,19 +257,36 @@ pub fn Conv1d(comptime cfg: ConvConfig) type {
             w: []const TB,
             b: []const f64,
             comptime bias_len: usize,
-        ) [channel_out * l_out]f64 {
+            cols: *[cols_len]f64,
+        ) [channel_out * spatial_out]f64 {
             comptime {
                 if (bias_len != 1 and bias_len != channel_out)
-                    @compileError("conv1d: bias must be (channel_out,) or a scalar");
+                    @compileError("conv: bias must be (channel_out,) or a scalar");
             }
-            var out: [channel_out * l_out]f64 = undefined;
+            var out: [channel_out * spatial_out]f64 = undefined;
             for (0..samples) |si| {
-                const xs: []const f64 = x[si * cin_s * l_in ..][0 .. cin_s * l_in];
+                const xs: []const f64 = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
                 const bs: []const f64 = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
-                const r = apply(TB, xs, w, bs, if (bias_len == 1) 1 else cout_s);
-                for (0..cout_s * l_out) |i| out[si * cout_s * l_out + i] = r[i];
+                const r = apply(TB, xs, w, bs, if (bias_len == 1) 1 else cout_s, cols);
+                for (0..cout_s * spatial_out) |i| out[si * cout_s * spatial_out + i] = r[i];
             }
             return out;
         }
     };
+}
+
+/// 1-D convolution is conv2d on a unit height axis, so the implementation is
+/// reused rather than restated: this translates the scalar geometry into the
+/// per-axis one and returns the same type. Nothing here computes.
+pub fn Conv1d(comptime cfg: Conv1dConfig) type {
+    return Conv2d(.{
+        .channel_in = cfg.channel_in,
+        .channel_out = cfg.channel_out,
+        .in_shape = .{ 1, cfg.l_in },
+        .kernel = .{ 1, cfg.kernel },
+        .stride = .{ 1, cfg.stride },
+        .pad = .{ 0, cfg.pad },
+        .dilation = .{ 1, cfg.dilation },
+        .samples = cfg.samples,
+    });
 }

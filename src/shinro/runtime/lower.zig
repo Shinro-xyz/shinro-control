@@ -34,6 +34,75 @@ const std = @import("std");
 const la = @import("linalg.zig");
 const conv = @import("conv.zig");
 
+/// Resolve a conv node's comptime geometry. One place builds the config, so the
+/// execution arm and the container-scope scratch scan cannot disagree, and the
+/// shape gates live here so both callers get them.
+///
+/// Every per-axis number comes from a baked `conv1d_*` table and every count from
+/// a traced shape, and the two are pinned against each other: the weight's tap
+/// count gives the kernel width, the operand gives the signal length, and the
+/// derived length is checked against the declared output. Those products are the
+/// whole check available — a flat operand has already forgotten which axis is
+/// which — so a disagreement is a compile error, never a runtime surprise.
+fn ConvType(comptime g: anytype, comptime node: anytype) type {
+    const x_n = g.nodes[node.inputs[0]];
+    const w_n = g.nodes[node.inputs[1]];
+
+    const samples: usize = comptime @intFromFloat(g.conv1d_samples[node.aux]);
+    const stride: usize = comptime @intFromFloat(g.conv1d_stride[node.aux]);
+    const pad: usize = comptime @intFromFloat(g.conv1d_pad[node.aux]);
+    const dil: usize = comptime @intFromFloat(g.conv1d_dilation[node.aux]);
+
+    // A 1-D signal is channel_in = 1 (rows = L, vec = true) and a 1-D output
+    // implies channel_out = 1 — the python handler only returns 1-D when the output
+    // has a single channel, so `vec` never hides a multi-channel result.
+    const channel_in = if (x_n.vec) 1 else x_n.rows;
+    const l_in = if (x_n.vec) x_n.rows else x_n.cols;
+    const channel_out = if (node.vec) 1 else node.rows;
+    const out_len = if (node.vec) node.rows else node.cols;
+    // Division truncates only when channel_in is not a multiple of samples — which
+    // the config's own comptime gate rejects first.
+    const kernel: usize = comptime w_n.cols / (channel_in / samples);
+
+    const C = conv.Conv1d(.{
+        .channel_in = channel_in,
+        .kernel = kernel,
+        .channel_out = channel_out,
+        .l_in = l_in,
+        .stride = stride,
+        .pad = pad,
+        .dilation = dil,
+        .samples = samples,
+    });
+    comptime {
+        // `samples` shares ONE filter across channel groups, so the weight is
+        // (channel_out/samples, ...) — not ONNX's (channel_out, ...) per-group
+        // layout. A weight that is not the shared shape is refused here, at compile
+        // time, because both layouts are valid matrices and nothing else about the
+        // shapes tells them apart.
+        if (w_n.rows != C.cout_s) @compileError(
+            "conv1d: weight must be (C_out/samples, C_in/samples*K) — the samples axis shares " ++
+                "one filter; ONNX grouped conv (one filter per group) is not this op",
+        );
+        if (C.spatial_out != out_len) @compileError(
+            "conv1d: traced output length disagrees with (L + 2*pad - dil*(K-1) - 1)/stride + 1",
+        );
+    }
+    return C;
+}
+
+/// Container-scope im2col scratch: the largest conv node's window matrix, zero
+/// when the graph has none. Sized here rather than per call because a stem's
+/// window matrix is tens of MiB (see the note in conv.zig) and would land on the
+/// stack.
+fn convScratchLen(comptime g: anytype) usize {
+    var m: usize = 0;
+    inline for (g.nodes) |node| {
+        if (node.op == .conv1d) m = @max(m, ConvType(g, node).cols_len);
+    }
+    return m;
+}
+
 /// Instantiate the comptime graph VM over a context type.
 ///
 /// `Ctx` is a namespace (typically `struct { pub const graph = …; pub const sm =
@@ -68,6 +137,14 @@ pub fn Vm(comptime Ctx: type) type {
         /// QP path's statically-allocated `solver` global. The graph writes every
         /// slot before it is read, so the buffer needs no initialization.
         var workspace: [g.buf_len]f64 align(16) = undefined;
+
+        /// im2col scratch, sized to the largest conv node in the graph (a
+        /// zero-length array when there is none). At container scope for the same
+        /// reason as `workspace`: a large stem's window matrix is tens of MiB and
+        /// would overflow a stack frame. Process-global like `workspace`, so `step`
+        /// stays non-reentrant and not thread-safe.
+        const conv_scratch_len = convScratchLen(g);
+        var conv_scratch: [conv_scratch_len]f64 align(16) = undefined;
 
         /// Run one tick of the closed-loop step through the generated node table.
         ///
@@ -439,69 +516,25 @@ pub fn Vm(comptime Ctx: type) type {
                     // over conv.Conv1d (im2col → la.gemm → channel-major copy-out).
                     // Operands [x, w, b]: x is (channel_in, L) row-major, w is
                     // (C_out/samples, C_in/samples*K) shared across samples, b is
-                    // (channel_out,) or a scalar. Geometry is comptime in the unrolled
-                    // node loop: channel and kernel counts come from the operand and
-                    // output shapes, stride/pad/dilation/samples from the baked
-                    // conv1d_* tables (the gemm alpha/beta pattern — aux is the shared
-                    // table index, no flag bits). The traced output length is checked
-                    // against the geometry's derived l_out here, before the call.
+                    // (channel_out,) or a scalar. Geometry, the weight-shape gate and
+                    // the output-length gate all live in ConvType, so the scratch scan
+                    // resolves exactly the config this arm runs.
                     .conv1d => {
                         const x = node_input(g.nodes[0..], node, &workspace);
                         const b = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const x_n = g.nodes[node.inputs[0]];
                         const w_n = g.nodes[node.inputs[1]];
                         const b_n = g.nodes[node.inputs[2]];
-
-                        const samples: usize = comptime @intFromFloat(g.conv1d_samples[node.aux]);
-                        const stride: usize = comptime @intFromFloat(g.conv1d_stride[node.aux]);
-                        const pad: usize = comptime @intFromFloat(g.conv1d_pad[node.aux]);
-                        const dil: usize = comptime @intFromFloat(g.conv1d_dilation[node.aux]);
-
-                        // A 1-D signal is channel_in = 1 (rows = L, vec = true) and a
-                        // 1-D output implies channel_out = 1 — the python handler only
-                        // returns 1-D when the output has a single channel, so `vec`
-                        // never hides a multi-channel result.
-                        const channel_in = if (x_n.vec) 1 else x_n.rows;
-                        const l_in = if (x_n.vec) x_n.rows else x_n.cols;
-                        const channel_out = if (node.vec) 1 else node.rows;
-                        const l_out = if (node.vec) node.rows else node.cols;
-                        // Division truncates only if channel_in is not a multiple of
-                        // samples — which Conv1d's own comptime gate rejects.
-                        const kernel: usize = comptime w_n.cols / (channel_in / samples);
-
-                        const C = conv.Conv1d(.{
-                            .channel_in = channel_in,
-                            .kernel = kernel,
-                            .channel_out = channel_out,
-                            .l_in = l_in,
-                            .stride = stride,
-                            .pad = pad,
-                            .dilation = dil,
-                            .samples = samples,
-                        });
-                        comptime {
-                            // `samples` shares ONE filter across channel groups, so the
-                            // weight is (channel_out/samples, ...) — not ONNX's
-                            // (channel_out, ...) per-group layout. A weight that is not
-                            // the shared shape is refused here, at compile time.
-                            if (w_n.rows != C.cout_s) @compileError(
-                                "conv1d: weight must be (C_out/samples, C_in/samples*K) — the samples axis " ++
-                                    "shares one filter; ONNX grouped conv (one filter per group) is not this op",
-                            );
-                            if (C.l_out != l_out) @compileError(
-                                "conv1d: traced output length disagrees with (L + 2*pad - dil*(K-1) - 1)/stride + 1",
-                            );
-                        }
+                        const C = ConvType(g, node);
 
                         // An f32-exact weight baked into const_blob_f32 selects the
                         // mixed-dtype path — node_input_at knows only .cst, so the f32
                         // blob is sliced here exactly as in the .gemm arm.
                         const r = if (w_n.op == .cst_f32) blk: {
                             const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                            break :blk C.forward(f32, x, w32, b, b_n.rows * b_n.cols);
+                            break :blk C.forward(f32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
                         } else blk: {
                             const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                            break :blk C.forward(f64, x, w, b, b_n.rows * b_n.cols);
+                            break :blk C.forward(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
                         };
                         for (0..node.rows * node.cols) |j| out[j] = r[j];
                     },
