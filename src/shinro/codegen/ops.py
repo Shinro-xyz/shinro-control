@@ -183,114 +183,190 @@ def _gemm(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarra
 
 
 @register_op(
-    "conv1d",
+    "conv",
     vm=VmOp(
         attrs=(
-            AttrSpec("stride", 1),
-            AttrSpec("pad", 0),
-            AttrSpec("dilation", 1),
-            AttrSpec("samples", 1),
-        )
+            AttrSpec("kernel_h", 1),
+            AttrSpec("kernel_w", 0),
+            AttrSpec("spatial_h", 1),
+            AttrSpec("spatial_w", 0),
+            AttrSpec("stride_h", 1),
+            AttrSpec("stride_w", 1),
+            AttrSpec("pad_h", 0),
+            AttrSpec("pad_w", 0),
+            AttrSpec("dilation_h", 1),
+            AttrSpec("dilation_w", 1),
+            AttrSpec("groups", 1),
+        ),
+        # `shared` is a bool, so it rides an aux bit (the gemm transB pattern)
+        # rather than a table of 0.0/1.0.
+        flags=("shared",),
     ),
-    trace=TraceSpec(params=lambda x, w, b, *, stride=1, pad=0, dilation=1, samples=1: None),
+    trace=TraceSpec(
+        params=lambda x,
+        w,
+        b,
+        *,
+        kernel_h=1,
+        kernel_w=0,
+        spatial_h=1,
+        spatial_w=0,
+        stride_h=1,
+        stride_w=1,
+        pad_h=0,
+        pad_w=0,
+        dilation_h=1,
+        dilation_w=1,
+        groups=1,
+        shared=False: None
+    ),
 )
-def _conv1d(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
-    """1-D convolution: cross-correlation over ``samples`` independent signals.
+def _conv(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
+    """2-D convolution: cross-correlation over ``groups`` channel partitions.
 
-    ``x`` is ``(channel_in, L)`` row-major; a 1-D signal is ``channel_in = 1``.
-    ``w`` is ``(cout_s, cin_s*K)`` — torch ``nn.Conv1d`` layout with the single
-    height axis dropped, channel-major then tap. ``b`` is ``(channel_out,)`` or a
+    ``x`` is ``(channel_in, spatial_h*spatial_w)`` row-major with the h axis
+    outermost — an image is ONNX's NCHW with the batch axis dropped, and a 1-D
+    signal declares ``spatial_h = 1``. ``w`` is ``(weight_rows, cin_g*kH*kW)``,
+    channel-major then tap (``ky*kW + kx``). ``b`` is ``(channel_out,)`` or a
     single shared bias.
 
-    ``samples`` is **not** ONNX/PyTorch's ``groups``, and the name differs on
-    purpose. There, ``groups`` partitions the channels and gives every group its
-    own filter (``groups == C_in == C_out`` is depthwise conv), so the weight is
-    ``(C_out, C_in/groups, K)``. Here ``samples`` partitions the channels and runs
-    **one** filter across every partition: the weight is ``(cout_s, cin_s*K)`` and
-    does not grow with ``samples``. Sample ``s`` reads input channels
-    ``[s*cin_s, (s+1)*cin_s)`` and writes output channels
-    ``[s*cout_s, (s+1)*cout_s)``; taps outside ``[0, L)`` are zero padding. With
-    ``samples == 1`` this is a plain convolution; with
-    ``samples == channel_in == channel_out`` it is N rollouts of the same policy
-    through one kernel, which is what an MPPI batch needs.
+    Geometry is **declared**, never inferred: ``kernel_h/kernel_w`` name the
+    window, ``spatial_h/spatial_w`` name the input extents and are pinned against
+    the operand's length, and the weight's column count is pinned against
+    ``cin_g*kH*kW``. A flat operand has forgotten which axis is which — a 4x6 and
+    a 6x4 image are both 24 values — so the declaration is the only thing that
+    says so, and every disagreement is an error rather than an inference.
+
+    ``groups`` is ONNX/PyTorch's ``groups``: it partitions the channels and gives
+    every group its own filter, so ``groups == C_in == C_out`` is depthwise conv
+    and the weight is ``(C_out, C_in/groups, kH*kW)``. Group ``s`` reads input
+    channels ``[s*cin_g, (s+1)*cin_g)`` and writes output channels
+    ``[s*cout_g, (s+1)*cout_g)``; taps outside the image are zero padding. With
+    ``groups == 1`` this is a plain convolution.
+
+    ``shared`` selects the other convention: **one** filter across every group,
+    weight ``(cout_g, cin_g*kH*kW)``, so the blob does not grow with the group
+    count. That is the MPPI sample batch — N rollouts of the same policy through
+    one kernel — and with ``groups == channel_in == channel_out`` it is N
+    independent signals. Both conventions are valid matrices, so the row count is
+    what tells them apart: ``cout_g`` rows are shared, ``channel_out`` rows are
+    grouped, and anything else is refused rather than guessed.
 
     The Zig mirror (``runtime/conv.zig``) composes the same two steps the numpy
     body spells out — ``im2col`` for the window matrix, then ``la.gemm`` with
-    ``m = l_out, n = cout_s, transB = true`` for the contraction — so the two
-    engines agree to the oracle tolerance rather than merely mathematically. The
-    sum order differs (numpy reduces all ``cin_s*K`` taps at once, the kernel
-    reduces per channel then accumulates), which is why the ``.so`` comparison is
-    tolerant rather than exact.
+    ``m = spatial_out, n = cout_s, transB = true`` per group — so the two engines
+    agree to the oracle tolerance rather than merely mathematically. The sum order
+    differs (numpy contracts every tap at once through one ``einsum``, the kernel
+    reduces a column at a time), which is why the ``.so`` comparison is tolerant
+    rather than exact.
 
     A 1-D input whose output has a single channel stays 1-D; everything else is
-    ``(channel_out, l_out)``. That keeps the VM's ``rows=n, cols=1, vec=true``
+    ``(channel_out, spatial_out)``. That keeps the VM's ``rows=n, cols=1, vec=true``
     convention unambiguous — ``vec`` implies ``channel_out == 1``.
     """
     x = values[node.inputs[0]]
     w = values[node.inputs[1]]
     b = values[node.inputs[2]]
 
-    stride = int(node.attrs.get("stride", 1))
-    pad = int(node.attrs.get("pad", 0))
-    dilation = int(node.attrs.get("dilation", 1))
-    samples = int(node.attrs.get("samples", 1))
-    if stride < 1 or dilation < 1 or samples < 1:
-        raise ValueError(f"conv1d: stride/dilation/samples must be >= 1, got {stride}/{dilation}/{samples}")
+    def attr(name: str, default: int) -> int:
+        return int(node.attrs.get(name, default))
+
+    kernel_h, kernel_w = attr("kernel_h", 1), attr("kernel_w", 0)
+    spatial_h, spatial_w = attr("spatial_h", 1), attr("spatial_w", 0)
+    stride_h, stride_w = attr("stride_h", 1), attr("stride_w", 1)
+    pad_h, pad_w = attr("pad_h", 0), attr("pad_w", 0)
+    dil_h, dil_w = attr("dilation_h", 1), attr("dilation_w", 1)
+    groups = attr("groups", 1)
+    shared = bool(node.attrs.get("shared", False))
+    if kernel_w < 1 or spatial_w < 1:
+        raise ValueError(
+            f"conv: kernel_w={kernel_w} / spatial_w={spatial_w} must be declared (>= 1) — the window and "
+            "the input extents are geometry the node states, not something read off the operand"
+        )
+    if min(kernel_h, spatial_h, stride_h, stride_w, dil_h, dil_w) < 1 or groups < 1 or min(pad_h, pad_w) < 0:
+        raise ValueError(
+            f"conv: kernel/stride/dilation/groups must be >= 1 and pads >= 0, got "
+            f"kernel={kernel_h}x{kernel_w} spatial={spatial_h}x{spatial_w} stride={stride_h}x{stride_w} "
+            f"pad={pad_h}x{pad_w} dilation={dil_h}x{dil_w} groups={groups}"
+        )
 
     vec = x.ndim == 1
     channel_in = 1 if vec else x.shape[0]
-    if channel_in % samples != 0:
-        raise ValueError(f"conv1d: {channel_in} input channels do not divide across samples={samples}")
-    cin_s = channel_in // samples
-
-    if w.ndim != 2 or w.shape[1] % cin_s != 0:
+    if channel_in * spatial_h * spatial_w != x.size:
         raise ValueError(
-            f"conv1d: weight shape {w.shape} is not (cout_s, cin_s*K) for channel_in={channel_in}, samples={samples}"
+            f"conv: operand of shape {x.shape} is not (channel_in={channel_in},"
+            f" spatial_h={spatial_h}, spatial_w={spatial_w}) = {channel_in * spatial_h * spatial_w} values"
         )
-    cout_s = w.shape[0]
-    channel_out = samples * cout_s
-    kernel = w.shape[1] // cin_s
-    if kernel < 1:
-        raise ValueError("conv1d: kernel size must be >= 1")
+    if channel_in % groups != 0:
+        raise ValueError(f"conv: {channel_in} input channels do not divide across groups={groups}")
+    cin_g = channel_in // groups
 
-    # The declared shape is the second witness for the weight layout: a shared
-    # per-sample filter gives `samples * w.shape[0]` output channels, while an
-    # ONNX per-group weight `(C_out, cin_s*K)` gives only `w.shape[0]`. With
-    # samples > 1 the two differ, so a graph whose declared shape came from ONNX
-    # intent is refused here instead of silently returning a differently grouped
-    # tensor. `shape` is empty for the tracer's shape probe, which has no
-    # declared shape yet.
+    if w.ndim != 2 or w.shape[1] % cin_g != 0:
+        raise ValueError(
+            f"conv: weight shape {w.shape} is not (weight_rows, cin_g*kH*kW) for channel_in={channel_in}, "
+            f"groups={groups}, kernel={kernel_h}x{kernel_w}"
+        )
+    patch_len = int(w.shape[1])
+    if patch_len != cin_g * kernel_h * kernel_w:
+        raise ValueError(
+            f"conv: weight has {patch_len} taps per row but cin_g*kH*kW = {cin_g}*{kernel_h}*{kernel_w} = "
+            f"{cin_g * kernel_h * kernel_w} — kernel_h/kernel_w must name the window the weight was built for"
+        )
+    rows = int(w.shape[0])
+    if shared:
+        cout_g = rows
+    else:
+        if rows % groups != 0:
+            raise ValueError(f"conv: grouped weight has {rows} rows, not a multiple of groups={groups}")
+        cout_g = rows // groups
+    channel_out = groups * cout_g
+
+    # The declared shape is the second witness for the weight layout: a shared and
+    # a grouped weight disagree on the row count whenever groups > 1, and a graph
+    # whose declared shape came from ONNX intent is refused here instead of
+    # silently returning a differently grouped tensor. `shape` is empty for the
+    # tracer's shape probe, which has no declared shape yet.
     if node.shape:
         declared = node.shape[0] if len(node.shape) == 2 else 1
         if declared != channel_out:
             raise ValueError(
-                f"conv1d: declared output {tuple(node.shape)} implies {declared} channel(s), but samples="
-                f"{samples} over a {tuple(w.shape)} weight gives {channel_out}. `samples` runs ONE filter "
-                f"across independent channel groups; ONNX/PyTorch `groups` gives each group its own "
-                f"filter. Use samples=1 for a plain convolution."
+                f"conv: declared output {tuple(node.shape)} implies {declared} channel(s), but "
+                f"{tuple(w.shape)} with groups={groups}, shared={shared} gives {channel_out}"
             )
 
-    x2 = np.asarray(x, dtype=np.float64).reshape(channel_in, -1)
-    l_in = x2.shape[1]
-    if l_in + 2 * pad < dilation * (kernel - 1) + 1:
-        raise ValueError(f"conv1d: kernel {kernel} wider than the padded signal (L={l_in}, pad={pad})")
-    if pad:
-        x2 = np.pad(x2, ((0, 0), (pad, pad)))
+    x3 = np.asarray(x, dtype=np.float64).reshape(channel_in, spatial_h, spatial_w)
+    if spatial_h + 2 * pad_h < dil_h * (kernel_h - 1) + 1:
+        raise ValueError(f"conv: kernel_h {kernel_h} taller than the padded height (H={spatial_h}, pad={pad_h})")
+    if spatial_w + 2 * pad_w < dil_w * (kernel_w - 1) + 1:
+        raise ValueError(f"conv: kernel_w {kernel_w} wider than the padded width (W={spatial_w}, pad={pad_w})")
+    if pad_h or pad_w:
+        x3 = np.pad(x3, ((0, 0), (pad_h, pad_h), (pad_w, pad_w)))
 
-    # (channel_in, l_out, kernel): every output position's taps, as a view. A
-    # dilated kernel spans `dilation*(K-1)+1` raw samples and takes every
-    # `dilation`-th tap inside that span — striding the *window* axis by dilation
+    # (channel_in, h_out, w_out, kH, kW): every output position's patch, as a
+    # view. A dilated kernel spans `dil*(k-1)+1` raw samples per axis and takes
+    # every `dil`-th tap inside that span — striding the *window* axis by dilation
     # instead would skip whole windows, which is stride, not dilation.
-    span = dilation * (kernel - 1) + 1
-    win = np.lib.stride_tricks.sliding_window_view(x2, span, axis=1)[:, ::stride, ::dilation]
-    l_out = win.shape[1]
-    win = win.reshape(samples, cin_s, l_out, kernel)
-    y = np.einsum("sclk,ock->sol", win, np.asarray(w, dtype=np.float64).reshape(cout_s, cin_s, kernel))
-    y = np.ascontiguousarray(y).reshape(channel_out, l_out)
+    span_h = dil_h * (kernel_h - 1) + 1
+    span_w = dil_w * (kernel_w - 1) + 1
+    win = np.lib.stride_tricks.sliding_window_view(x3, (span_h, span_w), axis=(1, 2))
+    win = win[:, ::stride_h, ::stride_w, ::dil_h, ::dil_w]
+    h_out, w_out = win.shape[1], win.shape[2]
+    win = win.reshape(groups, cin_g, h_out, w_out, kernel_h, kernel_w)
+
+    wk = np.asarray(w, dtype=np.float64).reshape(
+        (cout_g, cin_g, kernel_h, kernel_w)
+        if shared
+        else (groups, cout_g, cin_g, kernel_h, kernel_w)
+    )
+    # Shared: one filter block contracts against every group. Grouped: each group
+    # contracts its own block, which is why the group axis appears in both
+    # operands of the second subscript.
+    y = np.einsum("scxyuv,ocuv->soxy" if shared else "scxyuv,socuv->soxy", win, wk)
+    y = np.ascontiguousarray(y).reshape(channel_out, h_out * w_out)
 
     bias = np.asarray(b, dtype=np.float64).reshape(-1)
     if bias.size not in (1, channel_out):
-        raise ValueError(f"conv1d: bias must be a scalar or ({channel_out},), got shape {bias.shape}")
+        raise ValueError(f"conv: bias must be a scalar or ({channel_out},), got shape {bias.shape}")
     y = y + (bias[0] if bias.size == 1 else bias.reshape(-1, 1))
     return y.reshape(-1) if (vec and channel_out == 1) else y
 

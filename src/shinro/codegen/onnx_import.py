@@ -25,10 +25,10 @@ Supported ONNX surface — everything else raises ``NotImplementedError``:
 - ``Gemm`` (``alpha`` / ``beta`` / ``transB``; ``transA=1`` is rejected) —
   lowered to the fused ``gemm`` op: one node does the contraction, the
   alpha/beta scales, the transposed-weight read, and the bias add
-- ``Conv`` (1-D only: a ``(N, C_in, 1, L)`` activation with a
-  ``(C_out, C_in, 1, K)`` weight, ``group=1``, symmetric width padding,
-  ``auto_pad="NOTSET"``) — lowered to the fused ``conv1d`` op, one node doing
-  the windowing, the cross-correlation and the bias add
+- ``Conv`` (1-D or 2-D: a ``(N, C_in, *spatial)`` activation with a
+  ``(C_out, C_in/group, *kernel)`` weight, any ``group``, symmetric padding
+  per axis, ``auto_pad="NOTSET"``) — lowered to the fused ``conv`` op, one
+  node doing the windowing, the cross-correlation and the bias add
 - ``MatMul``
 - ``Add`` / ``Mul`` / ``Sub`` / ``Div`` / ``Pow`` and the unary ``Neg`` /
   ``Abs`` / ``Exp`` — elementwise, routed to the matching VM op
@@ -171,8 +171,45 @@ _UNARY_OPS = {"Relu": "relu", "Tanh": "tanh", "Sigmoid": "sigmoid", "Neg": "neg"
 #: Attributes Gemm may carry; any other attribute is rejected.
 _GEMM_ATTRS = frozenset({"alpha", "beta", "transA", "transB"})
 #: Attributes the 1-D Conv importer understands (ONNX conv always carries a
-#: 4-D tensor, so the spatial lists have a height entry that must be trivial).
+#: 4-D tensor, so the spatial lists always carry a height entry — trivial for a
+#: 1-D conv and real for a 2-D one.
 _CONV_ATTRS = frozenset({"auto_pad", "dilations", "group", "kernel_shape", "pads", "strides"})
+
+#: Ops that leave a rank-2 activation's (h, w) split intact: elementwise, unary and
+#: broadcast ops cannot permute positions, so their output carries the operand's
+#: extents. A permuting or reshaping op is deliberately not here — it states its
+#: own split, and an op missing from this set only costs a refused conv, never a
+#: wrong one.
+_SPATIAL_PRESERVING = frozenset(
+    {
+        "abs",
+        "add",
+        "clip",
+        "copy",
+        "cos",
+        "div",
+        "elu",
+        "exp",
+        "gelu",
+        "layernorm",
+        "leaky_relu",
+        "log",
+        "min",
+        "mod",
+        "mul",
+        "ne",
+        "neg",
+        "pow",
+        "relu",
+        "sigmoid",
+        "sign",
+        "sin",
+        "sqrt",
+        "sub",
+        "tanh",
+        "where",
+    }
+)
 #: ONNX Slice attributes (the opset-1 form; opset 10+ passes the same values
 #: as input tensors instead, so this set only gates the attribute spelling).
 _SLICE_ATTRS = frozenset({"starts", "ends", "axes", "steps"})
@@ -253,6 +290,16 @@ class _OnnxImporter:
         # cell only materialises an output slice for the halves in here.
         self.consumed: set[str] = set()
 
+        # (h, w) of a rank-2 activation whose flat length has forgotten them. A
+        # conv node must declare spatial_h/spatial_w, and this is where they come
+        # from: a reshape to (C, H, W) records them and every shape-preserving op
+        # carries them forward. A missing entry is the honest "unknown" — nothing
+        # here is inferred from a length that cannot state it.
+        self.spatial: dict[int, tuple[int, int]] = {}
+        # (h, w) of the observation when the model declares it as an image
+        # ((N, C, H, W)); None for a flat observation vector.
+        self.obs_spatial: tuple[int, int] | None = None
+
         # Overwritten by _resolve_action_cfg(); the defaults keep the object
         # introspectable before build() runs.
         self.action_space = "continuous"
@@ -304,6 +351,10 @@ class _OnnxImporter:
         # reads the encoded observation while the graph's only port stays the
         # raw state.
         self.bind(input_name, self.fold_encoder(state_id, n_x=n_x, state_keys=state_keys))
+        if self.obs_spatial is not None:
+            # The encoder's output is the frame, flattened: this is the only place
+            # that knows it is a (C, H, W) image and not an arbitrary vector.
+            self.spatial[self.tensors[input_name]] = self.obs_spatial
 
         for idx in sorted(needed):
             node = nodes[idx]
@@ -367,7 +418,7 @@ class _OnnxImporter:
         input_value_info = next(i for i in graph_proto.input if i.name == input_name)
 
         state_keys = self.obs_cfg.get("state_keys")
-        declared_obs = _declared_last_dim(input_value_info)
+        declared_obs, obs_extents = _declared_obs(input_value_info)
         if state_keys is None:
             if declared_obs is None:
                 raise ValueError("cannot infer the observation dimension from the ONNX input shape — set observation.state_keys")
@@ -381,6 +432,9 @@ class _OnnxImporter:
             n_x = max(state_keys) + 1 if state_keys else 0
         if n_x <= 0 or any(k < 0 or k >= n_x for k in state_keys):
             raise ValueError(f"observation.state_keys {state_keys} out of range for n_x={n_x}")
+        # An image declaration says which axis is the height, which a flat port
+        # cannot; kept here so a conv over the port can declare spatial_h/spatial_w.
+        self.obs_spatial = obs_extents
         return input_name, state_keys, n_x
 
     # ── graph emission ────────────────────────────────────────────────────
@@ -407,8 +461,21 @@ class _OnnxImporter:
         """
         if not has_op(op):
             raise missing_op_error(op)
+        spatial: tuple[int, int] | None = None
         if op == "reshape" and "target_shape" in attrs:
-            attrs["target_shape"] = _collapse_leading_singletons(attrs["target_shape"])
+            dims = tuple(int(d) for d in attrs["target_shape"])
+            while len(dims) > 2 and dims[0] == 1:
+                dims = dims[1:]
+            # A rank-3 target whose trailing axes are both non-trivial is an image
+            # being reshaped out of an encoder: (C, H, W). The VM has no 3-D
+            # tensors, so the h axis folds into the flat width — (C, H*W) — and the
+            # two extents are remembered for the conv that consumes them. A
+            # recurrent export's (1, 1, I) target has trivial trailing axes and is
+            # left to the singleton collapse below.
+            if len(dims) == 3 and min(dims[1:]) > 1:
+                spatial = (dims[1], dims[2])
+                dims = (dims[0], dims[1] * dims[2])
+            attrs["target_shape"] = _collapse_leading_singletons(dims)
         probe = Node(op=op, inputs=list(inputs), shape=(), attrs=dict(attrs))
         value = np.asarray(OP_HANDLERS[op](probe, self.values, self.inputs), dtype=np.float64)
         if value.ndim > 2:
@@ -418,6 +485,13 @@ class _OnnxImporter:
             )
         node_id = self.g.emit(op, inputs, value.shape, **attrs)
         self.values[node_id] = value
+        if spatial is not None:
+            self.spatial[node_id] = spatial
+        elif op in _SPATIAL_PRESERVING:
+            for i in inputs:
+                if i in self.spatial and self.values[i].shape == value.shape:
+                    self.spatial[node_id] = self.spatial[i]
+                    break
         return node_id
 
     def const(self, value: Any) -> int:
@@ -616,44 +690,53 @@ class _OnnxImporter:
         )
 
     def emit_conv(self, inputs: list[str], attrs: dict[str, Any]) -> int:
-        """Emit one fused ``conv1d`` node for a 1-D ONNX ``Conv``.
+        """Emit one fused ``conv`` node for a 1-D or 2-D ONNX ``Conv``.
 
         The fused kernel (``runtime/conv.zig``) owns the whole windowed
         contraction — im2col, the cross-correlation, the bias add — so a torch
-        ``nn.Conv1d`` costs one node and one output-sized slot instead of the
-        ``~2L`` slice/mul/sum nodes the same arithmetic would otherwise need.
+        ``nn.Conv2d``/``nn.Conv1d`` costs one node and one output-sized slot
+        instead of the ``~2HW`` slice/mul/sum nodes the same arithmetic would
+        otherwise need. A 1-D conv is the ``h = 1`` case of the same kernel, so
+        both ranks land on one op and one im2col walk.
 
         Two layouts collapse here: ONNX stores the weight as
-        ``(C_out, C_in/group, 1, K)``, and the kernel wants torch's
-        ``(C_out, C_in*K)`` (channel-major, then tap, with the height axis
-        dropped). Both are the same numbers, so this is a reshape of a baked
-        constant, not a graph op.
+        ``(C_out, C_in/group, *kernel)``, and the kernel wants
+        ``(C_out, C_in/group * kH * kW)`` (channel-major, then tap). Both are the
+        same numbers in the same order, so this is a reshape of a baked constant,
+        not a graph op.
 
-        Three boundaries are refused rather than approximated:
+        ``group`` maps straight onto the kernel's ``groups``: each group owns a
+        filter block, so the weight keeps all ``C_out`` rows. ``shared`` stays
+        false — it is the MPPI sample batch (ONE filter across the groups), a
+        different function that no ONNX attribute asks for.
 
-        - ``group != 1`` — the VM's ``samples`` axis runs ONE filter across
-          channel groups (it exists for MPPI-style sample batching, where N
-          rollouts run the same policy); ONNX's group conv stores a *distinct*
-          filter per group, so mapping one onto the other would silently compute
-          a different function.
-        - ``auto_pad`` other than ``NOTSET`` — ``SAME_*`` derives the padding
-          from the input length, while the kernel bakes ``pad`` into the node.
-        - a weight that is not an initializer, or width padding that is not
-          symmetric (the kernel takes one ``pad`` for both edges).
+        Boundaries refused rather than approximated:
+
+        - a kernel that is not 1-D or 2-D — the VM is flat 1-D/2-D, so a 3-D conv
+          would need a third axis in the im2col walk;
+        - ``auto_pad`` other than ``NOTSET`` — ``SAME_*`` derives the padding from
+          the input extent, while the kernel bakes ``pad`` into the node;
+        - a weight that is not an initializer, or padding that is asymmetric on an
+          axis (the kernel takes one pad per axis);
+        - a 2-D conv whose activation extents are unknown: a flat ``(C, H*W)``
+          operand has forgotten which axis is which, so ``H`` and ``W`` must
+          arrive from the reshape that produced it (:meth:`emit`'s rank-3
+          collapse). Nothing is inferred from a length that cannot state it.
 
         A missing bias becomes an explicit ``const(0.0)`` scalar, exactly as in
         :meth:`emit_gemm`, so the kernel's three-operand contract stays uniform.
 
         Returns:
-            The id of the emitted ``conv1d`` node.
+            The id of the emitted ``conv`` node.
 
         Raises:
-            NotImplementedError: On unknown attributes, ``group != 1``, a
-                non-``NOTSET`` ``auto_pad``, a non-1-D weight, height-axis
-                stride/dilation/padding, or a non-initializer weight.
+            NotImplementedError: On unknown attributes, a non-``NOTSET``
+                ``auto_pad``, a rank-3 kernel, a non-initializer weight, or a 2-D
+                conv whose activation extents are unknown.
             ValueError: On a channel mismatch between the activation and the
-                weight, a ``kernel_shape`` that disagrees with the weight, or
-                asymmetric width padding.
+                weight, a ``kernel_shape`` that disagrees with the weight,
+                asymmetric padding, a kernel that overruns its axis, or a produced
+                shape that disagrees with the declared geometry.
         """
         unknown = set(attrs) - _CONV_ATTRS
         if unknown:
@@ -663,67 +746,143 @@ class _OnnxImporter:
         if str(attrs.get("auto_pad", "NOTSET")) != "NOTSET":
             raise NotImplementedError(
                 f"ONNX Conv auto_pad={attrs['auto_pad']!r} is not supported: the kernel bakes a fixed "
-                "symmetric pad, while SAME_* derives it from the input length"
+                "symmetric pad, while SAME_* derives it from the input extent"
             )
-        group = int(attrs.get("group", 1))
-        if group != 1:
-            raise NotImplementedError(
-                f"ONNX Conv group={group} is not supported: the VM's conv1d `samples` axis runs one "
-                "filter across channel groups (an MPPI-style sample batch), whereas ONNX stores a distinct "
-                "filter per group"
-            )
-
         weight = self.initializers.get(inputs[1])
         if weight is None:
             raise NotImplementedError("ONNX Conv weight must be an initializer (a baked constant)")
-        if weight.ndim != 4 or weight.shape[2] != 1:
+        rank = int(weight.ndim) - 2
+        if rank != 2:
             raise NotImplementedError(
-                f"ONNX Conv is 1-D only here (expected weight (C_out, C_in, 1, K), got {weight.shape})"
+                f"ONNX Conv kernel {tuple(weight.shape)} is rank-{max(rank, 1)}; only Conv1d and Conv2d "
+                "map here — a 3-D conv would need a third axis in the im2col walk"
             )
-        cout, cin, _, kernel = (int(d) for d in weight.shape)
+        cout, cin_g = int(weight.shape[0]), int(weight.shape[1])
+        # ONNX always stores the kernel as 2-D (C_out, C_in/group, kH, kW), so a 1-D
+        # conv is kH = 1 with an untouched height axis — not a rank-1 weight. Reading
+        # it that way keeps the height a real axis that happens to be unit-length,
+        # which is exactly the collapse the kernel itself performs.
+        k_h, k_w = (int(d) for d in weight.shape[2:])
+        kernels = (k_h, k_w)
         declared = attrs.get("kernel_shape")
-        if declared is not None and tuple(int(d) for d in declared) != (1, kernel):
+        if declared is not None and tuple(int(d) for d in declared) != kernels:
             raise ValueError(f"ONNX Conv kernel_shape {tuple(declared)} disagrees with the weight {weight.shape}")
+        group = int(attrs.get("group", 1))
+        if group < 1:
+            raise ValueError(f"ONNX Conv group={group} must be >= 1")
+        if cout % group != 0:
+            raise ValueError(f"ONNX Conv has {cout} output channels, not a multiple of group={group}")
+        channel_in = cin_g * group
 
-        strides = tuple(int(d) for d in attrs.get("strides", (1, 1)))
-        dilations = tuple(int(d) for d in attrs.get("dilations", (1, 1)))
+        def two(name: str, default: tuple[int, int]) -> tuple[int, int]:
+            vals = tuple(int(d) for d in attrs.get(name, default))
+            if len(vals) != 2:
+                raise ValueError(f"ONNX Conv {name}={vals} needs one entry per spatial axis (2), not {len(vals)}")
+            return vals[0], vals[1]
+
+        s_h, s_w = two("strides", (1, 1))
+        d_h, d_w = two("dilations", (1, 1))
         pads = tuple(int(d) for d in attrs.get("pads", (0, 0, 0, 0)))
-        if len(strides) != 2 or strides[0] != 1:
-            raise NotImplementedError(f"ONNX Conv strides {strides} are not 1-D (the height stride must be 1)")
-        if len(dilations) != 2 or dilations[0] != 1:
-            raise NotImplementedError(f"ONNX Conv dilations {dilations} are not 1-D (the height dilation must be 1)")
-        if len(pads) != 4 or pads[0] != 0 or pads[2] != 0:
-            raise NotImplementedError(f"ONNX Conv pads {pads} pad the height axis; only the width axis can be padded")
-        if pads[1] != pads[3]:
-            raise ValueError(
-                f"ONNX Conv pads {pads} are asymmetric in width ({pads[1]} vs {pads[3]}); the kernel takes one pad"
-            )
+        if len(pads) != 4:
+            raise ValueError(f"ONNX Conv pads {pads} needs 4 entries (begin h, begin w, end h, end w)")
+        # ONNX pads are [begin_h, begin_w, end_h, end_w]; the kernel takes one
+        # symmetric pad per axis, so an asymmetric axis is refused rather than
+        # averaged into a different convolution.
+        if (pads[0], pads[1]) != (pads[2], pads[3]):
+            raise ValueError(f"ONNX Conv pads {pads} are asymmetric per axis; the kernel takes one pad per axis")
+        p_h, p_w = pads[0], pads[1]
 
         x = self.tensor(inputs[0])
         x_value = self.value_of(x)
-        if x_value.ndim == 2 and x_value.shape[0] != cin:
-            raise ValueError(f"ONNX Conv activation has {x_value.shape[0]} channels but the weight expects {cin}")
-        if x_value.ndim == 1 and cin != 1:
-            if x_value.shape[0] % cin != 0:
+        # Extents recorded on the operand *before* the (C, H*W) reshape below: a
+        # flat port's split is known from the model's declaration, not from the
+        # reshape this method introduces to read it.
+        ext = self.spatial.get(x)
+        if x_value.ndim == 1:
+            if x_value.size % channel_in != 0:
                 raise ValueError(
-                    f"ONNX Conv activation has {x_value.shape[0]} values, not a whole multiple of {cin} channels"
+                    f"ONNX Conv activation has {x_value.size} values, not a whole multiple of "
+                    f"{channel_in} channels"
                 )
-            # A flat (C*L,) port: split it into the (C, L) form the kernel reads.
-            x = self.emit("reshape", [x], target_shape=(cin, -1))
+            # A flat (C*H*W,) port: split it into the (C, H*W) form the kernel reads.
+            x = self.emit("reshape", [x], target_shape=(channel_in, x_value.size // channel_in))
+            x_value = self.value_of(x)
+        if ext is None:
+            ext = self.spatial.get(x)
+        if x_value.shape[0] != channel_in:
+            raise ValueError(
+                f"ONNX Conv activation has {x_value.shape[0]} channels but the weight expects {channel_in} "
+                f"(C_in/group={cin_g} x group={group})"
+            )
+        span = int(x_value.shape[1])
+
+        if ext is not None:
+            # The model declared the split (an (N, C, H, W) input or a Reshape to
+            # it), and it is authoritative: a kH = 1 conv over a 3x4 image walks
+            # each row, not one long row of 12.
+            spatial_h, spatial_w = ext
+            if spatial_h * spatial_w != span:
+                raise ValueError(
+                    f"ONNX Conv activation {tuple(x_value.shape)} does not hold a {spatial_h}x{spatial_w} "
+                    "image; the extents recorded for it disagree with its length"
+                )
+        elif k_h == 1 and s_h == 1 and p_h == 0 and d_h == 1:
+            # The height axis is unit-length and untouched: the 1-D collapse. The
+            # operand is one row, so there is nothing to infer.
+            spatial_h, spatial_w = 1, span
+        else:
+            raise NotImplementedError(
+                f"ONNX Conv2d kernel {kernels} needs the activation's height and width, and "
+                f"{tuple(x_value.shape)} carries only their product: the flat form has forgotten "
+                "which axis is which. Supply them with a Reshape to (C, H, W) — the import collapses "
+                "that target to (C, H*W) and remembers the two extents — or keep the kernel 1-D"
+            )
+
+        def out_extent(size: int, kernel: int, stride: int, pad: int, dil: int) -> int:
+            reach = dil * (kernel - 1) + 1
+            if size + 2 * pad < reach:
+                raise ValueError(
+                    f"ONNX Conv kernel {kernel} (dilation {dil}) reaches {reach} samples but the axis is "
+                    f"{size} long with pad {pad}"
+                )
+            return (size + 2 * pad - reach) // stride + 1
+
+        h_out = out_extent(spatial_h, k_h, s_h, p_h, d_h)
+        w_out = out_extent(spatial_w, k_w, s_w, p_w, d_w)
 
         b = self.tensor(inputs[2]) if len(inputs) == 3 else self.const(0.0)
         if self.value_of(b).size not in (1, cout):
             raise ValueError(f"ONNX Conv bias must be a scalar or ({cout},), got {self.value_of(b).shape}")
 
-        w = self.const(np.asarray(weight, dtype=np.float64).reshape(cout, cin * kernel))
-        return self.emit(
-            "conv1d",
+        # `group` maps straight onto the kernel's `groups`: every group owns a
+        # filter block, so the weight keeps all C_out rows.
+        w = self.const(np.asarray(weight, dtype=np.float64).reshape(cout, cin_g * k_h * k_w))
+        node = self.emit(
+            "conv",
             [x, w, b],
-            stride=strides[1],
-            pad=pads[1],
-            dilation=dilations[1],
-            samples=1,
+            kernel_h=k_h,
+            kernel_w=k_w,
+            spatial_h=spatial_h,
+            spatial_w=spatial_w,
+            stride_h=s_h,
+            stride_w=s_w,
+            pad_h=p_h,
+            pad_w=p_w,
+            dilation_h=d_h,
+            dilation_w=d_w,
+            groups=group,
+            shared=False,
         )
+        # The oracle owns the output shape; this cross-check pins the extents it was
+        # given. A disagreement means the declared geometry and the arithmetic have
+        # drifted apart, which the next conv in the chain would inherit silently.
+        got = tuple(self.value_of(node).shape)
+        if got not in ((cout, h_out * w_out), (h_out * w_out,)):
+            raise ValueError(f"ONNX Conv produced shape {got}, not the ({cout}, {h_out * w_out}) its geometry declares")
+        # A following conv needs this output's own split, which its flat form cannot
+        # state. Recorded here, where the arithmetic that produced it is in view.
+        self.spatial[node] = (h_out, w_out)
+        return node
 
     # ── host-supplied randomness ──────────────────────────────────────────
 
@@ -1925,6 +2084,29 @@ def _declared_last_dim(value_info: Any) -> int | None:
         return None
     last = dims[-1]
     return int(last.dim_value) if last.dim_value and last.dim_value > 0 else None
+
+
+def _declared_obs(value_info: Any) -> tuple[int | None, tuple[int, int] | None]:
+    """Return an input's observation length and, for an image, its (h, w) extents.
+
+    A flat policy declares ``(N, n_obs)`` and the count is the last dimension. A
+    CNN policy declares its camera frames as ``(N, C, H, W)`` — or ``(C, H, W)``
+    with the batch axis already dropped — and the observation the plant supplies
+    is the flattened frame, so the count is ``C*H*W``. The extents are returned
+    separately because that product is all a flat port can remember: a 4x6 and a
+    6x4 frame are both 24 values.
+
+    Returns:
+        ``(n_obs, (h, w))``; the extents are None for a flat declaration, and
+        ``n_obs`` is None when the declaration is symbolic.
+    """
+    dims = [int(d.dim_value) if d.dim_value and d.dim_value > 0 else 0 for d in value_info.type.tensor_type.shape.dim]
+    while len(dims) > 2 and dims[0] == 1:
+        dims = dims[1:]
+    if len(dims) == 3 and all(d > 1 for d in dims):
+        return dims[0] * dims[1] * dims[2], (dims[1], dims[2])
+    last = dims[-1] if dims else 0
+    return (last if last > 0 else None), None
 
 
 def _obs_vector(values: Any, n_obs: int, field: str) -> np.ndarray:

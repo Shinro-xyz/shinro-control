@@ -108,14 +108,15 @@ test "apply: channel-major output with a per-channel bias" {
     );
 }
 
-test "forward: samples stay independent" {
-    // 2 samples x 1 channel in, 1 channel out, one filter shared by both samples
+test "forward: groups stay independent" {
+    // 2 groups x 1 channel in, 1 channel out, one filter shared by both groups
     const c = conv.Conv1d(.{
         .channel_in = 2,
         .kernel = 2,
         .channel_out = 2,
         .l_in = 5,
-        .samples = 2,
+        .groups = 2,
+        .shared = true,
     });
     try std.testing.expectEqual(@as(usize, 1), c.cin_s);
     try std.testing.expectEqual(@as(usize, 1), c.cout_s);
@@ -130,16 +131,16 @@ test "forward: samples stay independent" {
     );
 }
 
-test "forward: every sample uses the same filter" {
-    // The point of the `samples` axis, and what separates it from ONNX's
-    // per-group filters: identical signals through the one weight give
-    // identical outputs.
+test "forward: every group uses the same filter when shared" {
+    // The point of `shared`, and what separates it from a grouped conv: identical
+    // signals through the one weight give identical outputs.
     const c = conv.Conv1d(.{
         .channel_in = 2,
         .kernel = 2,
         .channel_out = 2,
         .l_in = 4,
-        .samples = 2,
+        .groups = 2,
+        .shared = true,
     });
     const x = [_]f64{ 1, 2, 3, 4, 1, 2, 3, 4 };
     const w = [_]f64{ 1, -1 };
@@ -148,6 +149,72 @@ test "forward: every sample uses the same filter" {
     try std.testing.expectEqual(
         [_]f64{ -1, -1, -1, -1, -1, -1 },
         c.forward(f64, &x, &w, &b, 1, &cols),
+    );
+}
+
+test "forward: a grouped weight gives every group its own filter" {
+    // The torch/ONNX `groups` convention: 2 groups and 2 output channels in
+    // total, so the weight carries channel_out = 2 rows — one row block per group,
+    // and `weight_rows` reports that (not cout_g) because the row count is what
+    // tells the two conventions apart.
+    const c = conv.Conv2d(.{
+        .channel_in = 2,
+        .channel_out = 2,
+        .kernel = .{ 1, 2 },
+        .in_shape = .{ 1, 4 },
+        .groups = 2,
+    });
+    try std.testing.expectEqual(@as(usize, 1), c.cin_s);
+    try std.testing.expectEqual(@as(usize, 1), c.cout_s);
+    try std.testing.expectEqual(@as(usize, 2), c.weight_rows);
+    const x = [_]f64{ 1, 2, 3, 4, 10, 20, 30, 40 };
+    const w = [_]f64{
+        1, -1, // group 0: the difference along the first channel
+        2, 2, //  group 1: twice the sum along the second
+    };
+    const b = [_]f64{ 0, 0 };
+    var cols: [c.cols_len]f64 = undefined;
+    // channel 0: x[p] - x[p+1] = [-1, -1, -1]; channel 1: 2*[30, 50, 70]
+    try std.testing.expectEqual(
+        [_]f64{ -1, -1, -1, 60, 100, 140 },
+        c.forward(f64, &x, &w, &b, 2, &cols),
+    );
+}
+
+test "groups: groups == channel_in == channel_out is depthwise" {
+    // Each channel filtered on its own — the `groups = C` case, weight
+    // (C, 1, kH, kW) — so no channel mixes into another. A 3x3 image with a 2x2
+    // kernel, per-channel filters, four positions per channel.
+    const c = conv.Conv2d(.{
+        .channel_in = 2,
+        .channel_out = 2,
+        .kernel = .{ 2, 2 },
+        .in_shape = .{ 3, 3 },
+        .groups = 2,
+    });
+    try std.testing.expectEqual(@as(usize, 1), c.cin_s);
+    try std.testing.expectEqual(@as(usize, 2), c.weight_rows);
+    try std.testing.expectEqual(@as(usize, 4), c.spatial_out);
+    const x = [_]f64{
+        1, 2, 3,
+        4, 5, 6,
+        7, 8, 9,
+        1, 1, 1,
+        1, 1, 1,
+        1, 1, 1,
+    };
+    const w = [_]f64{
+        1, 0,
+        0, 1, // channel 0: the diagonal of each window
+        1, 1,
+        1, 1, // channel 1: the window sum
+    };
+    const b = [_]f64{ 0, 0 };
+    var cols: [c.cols_len]f64 = undefined;
+    // channel 0 diagonal: 1+5, 2+6, 4+8, 5+9; channel 1 sums four ones.
+    try std.testing.expectEqual(
+        [_]f64{ 6, 8, 12, 14, 4, 4, 4, 4 },
+        c.forward(f64, &x, &w, &b, 2, &cols),
     );
 }
 

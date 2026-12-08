@@ -183,14 +183,15 @@ def _build_lowered_ops_graph():
     )
 
 
-def _build_conv1d_graph():
-    """Every geometry path the fused ``conv1d`` kernel distinguishes.
+def _build_conv_graph():
+    """Every geometry path the fused ``conv`` kernel distinguishes.
 
     One named output per cell, so the ``.so`` and ``interpret()`` can be
     compared cell by cell: plain, zero-padded, strided, dilated, stride +
     dilation together, multi-channel input, multi-channel output with a
-    per-channel bias, and the sample-batch ``groups`` axis (one shared filter
-    over independent channel groups).
+    per-channel bias, both group conventions (torch-style ``groups`` with one
+    filter per group, and ``shared=True`` with one filter across them), and a
+    2-D image window walked row-major with h outer.
 
     Both weight blobs are exercised. ``w2_f32`` is f32-exact, so
     ``_is_f32_weight`` routes it into ``const_blob_f32`` and the kernel takes its
@@ -204,35 +205,48 @@ def _build_conv1d_graph():
     x8 = g.input("cv_x8", (8,))
     x26 = g.input("cv_x26", (2, 6))
     x16 = g.input("cv_x16", (1, 6))
+    x2d = g.input("cv_x2d", (2, 12))  # two channels of a 3x4 image
 
     w2_f32 = g.const(np.array([[0.5, -2.0]]))  # (C_out, C_in*K), f32-exact
     w3_f64 = g.const(np.array([[1.0 / 3.0, np.pi, -0.1]]))  # not f32-exact
     w_in2 = g.const(np.array([[1.0, 0.5, -1.0, 0.25]]))  # C_in=2, K=2
     w_out2 = g.const(np.array([[1.0, 2.0, 3.0], [-1.0, 0.5, 0.25]]))  # C_out=2, K=3
-    w_grp = g.const(np.array([[1.0, -1.0]]))  # (C_out/groups, C_in/groups*K)
+    w_shared = g.const(np.array([[1.0, -1.0]]))  # (cout_g, cin_g*K), shared
+    w_grp = g.const(np.array([[1.0, -1.0], [0.5, 2.0]]))  # (C_out, cin_g*K), grouped
+    w_2d = g.const(np.array([[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0]]))  # 2x2, depthwise
     b_scalar = g.const(np.array([0.25]))
     b_zero = g.const(np.array([0.0]))
     b_two = g.const(np.array([0.5, -0.5]))
 
     # L=5, K=2 -> 4; L + 2*pad - K + 1 with pad=1 -> 5
-    outs["f32_plain"] = g.emit("conv1d", [x5, w2_f32, b_scalar], (4,))
-    outs["f64_padded"] = g.emit("conv1d", [x5, w3_f64, b_zero], (5,), pad=1)
+    outs["f32_plain"] = g.emit("conv", [x5, w2_f32, b_scalar], (4,), kernel_w=2, spatial_w=5)
+    outs["f64_padded"] = g.emit("conv", [x5, w3_f64, b_zero], (5,), kernel_w=3, spatial_w=5, pad_w=1)
     # L=8, K=3: stride 2 -> 3; dilation 2 -> 4; both -> 2
-    outs["strided"] = g.emit("conv1d", [x8, w3_f64, b_scalar], (3,), stride=2)
-    outs["dilated"] = g.emit("conv1d", [x8, w3_f64, b_zero], (4,), dilation=2)
-    outs["stride_dilation"] = g.emit("conv1d", [x8, w3_f64, b_zero], (2,), stride=2, dilation=2)
+    outs["strided"] = g.emit("conv", [x8, w3_f64, b_scalar], (3,), kernel_w=3, spatial_w=8, stride_w=2)
+    outs["dilated"] = g.emit("conv", [x8, w3_f64, b_zero], (4,), kernel_w=3, spatial_w=8, dilation_w=2)
+    outs["stride_dilation"] = g.emit(
+        "conv", [x8, w3_f64, b_zero], (2,), kernel_w=3, spatial_w=8, stride_w=2, dilation_w=2
+    )
     # (2, 6) with K=2 -> (1, 5): the contraction spans both input channels
-    outs["multi_in"] = g.emit("conv1d", [x26, w_in2, b_scalar], (1, 5))
+    outs["multi_in"] = g.emit("conv", [x26, w_in2, b_scalar], (1, 5), kernel_w=2, spatial_w=6)
     # (1, 6) with C_out=2 and a per-channel bias, pad 1 -> (2, 6)
-    outs["multi_out_bias"] = g.emit("conv1d", [x16, w_out2, b_two], (2, 6), pad=1)
-    # 2 samples x 1 channel, one shared filter -> (2, 5)
-    outs["samples"] = g.emit("conv1d", [x26, w_grp, b_scalar], (2, 5), samples=2)
+    outs["multi_out_bias"] = g.emit("conv", [x16, w_out2, b_two], (2, 6), kernel_w=3, spatial_w=6, pad_w=1)
+    # 2 groups x 1 channel, ONE filter shared by both -> (2, 5)
+    outs["groups_shared"] = g.emit(
+        "conv", [x26, w_shared, b_scalar], (2, 5), kernel_w=2, spatial_w=6, groups=2, shared=True
+    )
+    # 2 groups, a filter each (torch/ONNX groups) -> (2, 5)
+    outs["groups"] = g.emit("conv", [x26, w_grp, b_two], (2, 5), kernel_w=2, spatial_w=6, groups=2)
+    # depthwise over a 3x4 image, 2x2 window -> 2*3 positions, one filter each
+    outs["depthwise_2d"] = g.emit(
+        "conv", [x2d, w_2d, b_two], (2, 6), kernel_h=2, kernel_w=2, spatial_h=3, spatial_w=4, groups=2
+    )
 
     for name, src in outs.items():
         g.output(name, src)
     return ComposedGraph(
         graph=g,
-        inputs=["cv_x5", "cv_x8", "cv_x26", "cv_x16"],
+        inputs=["cv_x5", "cv_x8", "cv_x26", "cv_x16", "cv_x2d"],
         outputs=list(outs),
         state_inputs=[],
         state_outputs=[],
@@ -364,7 +378,7 @@ def _build_smc_graph(
     SMC is the first lowered controller whose runtime inputs are live plant
     evaluations (``f_x = f(x)``, ``g_x = g(x)``), so there is no estimator to
     compose with — and ``compose()`` deliberately has no role for ``f_x``/
-    ``g_x`` (it refuses them rather than mis-wiring; see ``compose.py``). The
+    ``g_x`` (it refuses them rather than wiring them wrong; see ``compose.py``). The
     graph is therefore traced standalone and lowered directly, with the
     dynamics terms as free C-ABI ports the host fills each tick. The plant
     stays on the host, exactly as it does for every other lowered controller.
@@ -564,9 +578,9 @@ def lowered_ops_so(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def conv_so(tmp_path_factory):
-    """Build a dedicated .so for the conv1d cell graph (its own graph_data.zig)."""
+    """Build a dedicated .so for the conv cell graph (its own graph_data.zig)."""
     d = tmp_path_factory.mktemp("zig-build-conv")
-    return _build_so(_build_conv1d_graph(), d, graph_path=d / "graph_data.zig")
+    return _build_so(_build_conv_graph(), d, graph_path=d / "graph_data.zig")
 
 
 @pytest.fixture(scope="session")
@@ -1377,8 +1391,8 @@ class TestLoweredOpsOracle:
                     assert np.array_equal(got, expected), f"op {name} diverged: got {got}, expected {expected}"
 
 
-class TestConv1dOracle:
-    """The fused conv1d kernel matches the numpy interpreter cell by cell.
+class TestConvOracle:
+    """The fused conv kernel matches the numpy interpreter cell by cell.
 
     Agreement is ~1e-13, not bit-exact: the kernel reduces one position's taps
     through im2col + ``gemm`` (channel-major ``dot``), while the handler reduces
@@ -1386,7 +1400,7 @@ class TestConv1dOracle:
     only the summation order differs.
     """
 
-    def test_conv1d_matches_interpreter(self, conv_so):
+    def test_conv_matches_interpreter(self, conv_so):
         lib, cg = conv_so
         rng = np.random.default_rng(5)
         n_out, n_state = output_split(cg)
@@ -1398,6 +1412,7 @@ class TestConv1dOracle:
                 "cv_x8": rng.normal(0.0, 1.0, (8,)),
                 "cv_x26": rng.normal(0.0, 1.0, (2, 6)),
                 "cv_x16": rng.normal(0.0, 1.0, (1, 6)),
+                "cv_x2d": rng.normal(0.0, 1.0, (2, 12)),
             }
             inputs = pack_arrays(cg, feed)
             out, _ = step_so(lib, inputs, n_out, n_state)
@@ -1413,7 +1428,7 @@ class TestConv1dOracle:
                     expected,
                     rtol=1e-12,
                     atol=1e-13,
-                    err_msg=f"conv1d cell {name!r} diverged: got {got}, expected {expected}",
+                    err_msg=f"conv cell {name!r} diverged: got {got}, expected {expected}",
                 )
 
 
@@ -2919,7 +2934,7 @@ class TestOnnxRecurrentPolicyOracle:
     This is the end-to-end gate for the recurrent path: ONNX (with separate
     ``h_in``/``c_in`` ports) -> fused cell + state ports -> lowered VM. The
     oracle feeds every port (the state ports included) random values and compares
-    every output *and* the state buffer, so a mis-wired recurrent port shows up
+    every output *and* the state buffer, so a wrongly wired recurrent port shows up
     as a mismatch rather than a silently-zero state.
     """
 

@@ -4,7 +4,7 @@ const std = @import("std");
 
 pub const Op = enum {
     cst, cst_f32, abs, add, any, argmax,
-    cholesky, clip, concat, conv1d, copy, cos,
+    cholesky, clip, concat, conv, copy, cos,
     div, elu, exp, gather, gelu, gemm,
     gru, inp, inv, layernorm, leaky_relu, log,
     lstm, lt, matmul, min, mod, mul,
@@ -78,10 +78,17 @@ pub const const_blob: []const f64 = std.mem.bytesAsSlice(f64, &_consts);
 pub const const_blob_f32 = [_]f32{};
 pub const gemm_alpha = [_]f64{};
 pub const gemm_beta = [_]f64{};
-pub const conv1d_stride = [_]f64{};
-pub const conv1d_pad = [_]f64{};
-pub const conv1d_dilation = [_]f64{};
-pub const conv1d_samples = [_]f64{};
+pub const conv_kernel_h = [_]f64{};
+pub const conv_kernel_w = [_]f64{};
+pub const conv_spatial_h = [_]f64{};
+pub const conv_spatial_w = [_]f64{};
+pub const conv_stride_h = [_]f64{};
+pub const conv_stride_w = [_]f64{};
+pub const conv_pad_h = [_]f64{};
+pub const conv_pad_w = [_]f64{};
+pub const conv_dilation_h = [_]f64{};
+pub const conv_dilation_w = [_]f64{};
+pub const conv_groups = [_]f64{};
 pub const clip_lo = [_]f64{-0x1.0000000000000p-1, -0x1.0000000000000p-1, -0x1.0000000000000p+0};
 pub const clip_hi = [_]f64{0x1.0000000000000p-1, 0x1.0000000000000p-1, 0x1.0000000000000p+0};
 pub const elu_alpha = [_]f64{};
