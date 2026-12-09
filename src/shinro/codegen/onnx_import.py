@@ -789,9 +789,9 @@ class _OnnxImporter:
             raise NotImplementedError(f"ONNX Conv carries unsupported attribute(s): {sorted(unknown)}")
         if len(inputs) not in (2, 3):
             raise NotImplementedError(f"ONNX Conv must have 2 or 3 inputs (got {len(inputs)})")
-        if str(attrs.get("auto_pad", "NOTSET")) != "NOTSET":
+        if _auto_pad(attrs) != "NOTSET":
             raise NotImplementedError(
-                f"ONNX Conv auto_pad={attrs['auto_pad']!r} is not supported: the kernel bakes a fixed "
+                f"ONNX Conv auto_pad={_auto_pad(attrs)!r} is not supported: the kernel bakes a fixed "
                 "symmetric pad, while SAME_* derives it from the input extent"
             )
         weight = self.initializers.get(inputs[1])
@@ -976,9 +976,9 @@ class _OnnxImporter:
             raise NotImplementedError(f"ONNX {op_type} carries unsupported attribute(s): {sorted(unknown)}")
         if len(inputs) != 1:
             raise NotImplementedError(f"ONNX {op_type} must have 1 input (got {len(inputs)})")
-        if str(attrs.get("auto_pad", "NOTSET")) != "NOTSET":
+        if _auto_pad(attrs) != "NOTSET":
             raise NotImplementedError(
-                f"ONNX {op_type} auto_pad={attrs['auto_pad']!r} is not supported: the kernel bakes a fixed "
+                f"ONNX {op_type} auto_pad={_auto_pad(attrs)!r} is not supported: the kernel bakes a fixed "
                 "symmetric pad, while SAME_*/VALID derive it from the input extent"
             )
         if int(attrs.get("storage_order", 0)) != 0:
@@ -1190,7 +1190,8 @@ class _OnnxImporter:
         and the sequence-length-1 "take the last step" dance) cannot run at
         runtime. Every operand's value *is* known at import time, so:
 
-        - ``Shape`` folds to a constant of the input's (statically known) dims;
+        - ``Shape`` folds to a constant of the input's declared dims when the VM
+          collapsed real axes to get there (see :meth:`_shape_dims`);
         - a fully-constant subtree folds to one ``const`` — the whole idiom
           collapses to the value the downstream ``Reshape`` consumes;
         - a shape-only op (``Squeeze``/``Unsqueeze``/``Cast``) becomes a
@@ -1215,9 +1216,17 @@ class _OnnxImporter:
         ids = [self.tensor(n) for n in inputs]
 
         # Shape depends only on its input's shape, which is static — fold it
-        # even when the op's own input is a data tensor.
+        # even when the op's own input is a data tensor. Opset 15's ``start``/
+        # ``end`` window is honored rather than ignored: a model that asks for
+        # ``Shape(obs, start=1, end=3)`` on a declared ``(1, 2, 6)`` means
+        # ``[2, 6]``, and folding the whole vector there mis-resizes the very
+        # ``Reshape`` the downstream const arithmetic feeds.
         if op_type == "Shape":
-            return self.const(np.asarray(self.value_of(ids[0]).shape, dtype=np.float64))
+            dims = self._shape_dims(inputs[0])
+            declared = self.declared_shapes.get(inputs[0])
+            rank = len(declared) if declared else len(dims)
+            windowed = _shape_window(dims, rank, attrs.get("start"), attrs.get("end"))
+            return self.const(np.asarray(windowed, dtype=np.float64))
 
         # A fully-constant subtree is pure metadata: evaluate it here and bake
         # one const, so no runtime op is needed for integer arithmetic.
@@ -1944,6 +1953,65 @@ class _OnnxImporter:
             dims[symbolic[0]] = count // others
         return dims if int(np.prod(dims, dtype=np.int64)) == count else None
 
+    def _shape_dims(self, x_name: str) -> tuple[int, ...]:
+        """The dims an ONNX ``Shape`` op over ``x_name`` must report.
+
+        ``Shape`` is metadata about the tensor ONNX knows, but the importer's
+        bound value has already been squeezed into the VM's 1-D/2-D world, so the
+        two disagree exactly where the VM collapsed something:
+
+        * **Declared rank <= 2.** Nothing beyond the batch axis was collapsed,
+          and the importer never materialises a batch axis at all (a flat port
+          is just its features). The bound shape is then the honest answer, and
+          it is what the pre-existing "reshape to the input's own size" idiom
+          has always relied on.
+        * **Declared rank >= 3.** The VM folded real axes away — an image's
+          ``(C, H, W)`` became ``(C, H*W)``. Reporting the bound shape back hands
+          the model a lie: MobileNetV2's ``Shape -> Gather(0) -> Concat -> Reshape``
+          tail read ``[1280, 49]`` for a tensor ONNX declares ``[1, 1280, 7, 7]``,
+          so the target became ``[1280, -1]`` instead of ``[1, -1]``. The declared
+          dims are authoritative here.
+
+        A declaration containing a symbolic axis after the first cannot be
+        resolved (the batch-1 doctrine fixes axis 0 only), and a declaration whose
+        element count disagrees with the bound value is not trusted — both fall
+        back to the bound shape rather than inventing numbers.
+
+        That first fallback is a bounded exception, not a default substitution:
+        a dynamic spatial extent makes the declaration genuinely unresolvable, and
+        the bound value is then the only concrete truth about the tensor. The
+        second is refused instead, because a count disagreement means one of the
+        two numbers is *wrong* rather than merely unknown — folding the squeezed
+        dims there would re-create exactly the ``[1280, 49]`` lie this method
+        exists to remove, surfacing later as an unrelated ``Gemm`` shape error.
+
+        Args:
+            x_name: ONNX tensor name the ``Shape`` op reads.
+
+        Returns:
+            The dims to fold into the constant, innermost axis last.
+
+        Raises:
+            NotImplementedError: If the declaration and the bound value disagree
+                on the element count.
+        """
+        bound = self.value_of(self.tensor(x_name)).shape
+        declared = self.declared_shapes.get(x_name)
+        if not declared or len(declared) <= 2:
+            return tuple(int(d) for d in bound)
+        if any(d is None or d <= 0 for d in declared[1:]):
+            return tuple(int(d) for d in bound)
+        dims = [1 if (d is None or d <= 0) else int(d) for d in declared]
+        declared_count = int(np.prod(dims, dtype=np.int64))
+        bound_count = int(np.prod(bound, dtype=np.int64))
+        if declared_count != bound_count:
+            raise NotImplementedError(
+                f"Shape over {x_name!r}: the declared dims {tuple(declared)} hold {declared_count} "
+                f"values but the tensor the importer bound holds {bound_count} - one of the two is "
+                "wrong, and folding either would resize a downstream Reshape silently"
+            )
+        return tuple(dims)
+
     def _declared_refusal(self, x_name: str, count: int) -> str:
         """Cause-specific text for a tensor whose declared shape is unusable.
 
@@ -2440,6 +2508,75 @@ def _needed_node_indices(
         needed.add(idx)
         stack.extend(n for n in _upstream_inputs(nodes[idx]) if n)
     return needed
+
+
+def _shape_window(
+    dims: tuple[int, ...], rank: int, start: Any, end: Any
+) -> tuple[int, ...]:
+    """ONNX opset-15 ``Shape(start, end)``: the folded dims cut to a window.
+
+    ONNX's own clamping: a negative ``start``/``end`` adds the rank, both are then
+    clamped to ``[0, rank]``, and ``start >= end`` yields an empty tensor. The
+    defaults are ``0`` and the rank, i.e. the whole vector. With neither attribute
+    present the fold is unchanged, which is the pre-opset-15 behaviour every
+    existing model relies on.
+
+    The window is measured against the tensor's **declared** rank, which is not
+    always the length of ``dims``: at a declared rank <= 2 the fold reports the
+    VM-bound shape (no batch axis to keep, the compat the rest of the importer
+    shares), so an axis the window could name may not be in the vector at all.
+    That case refuses instead of computing an off-by-one window over the wrong
+    rank — ``Shape(start=1)`` over a declared ``(1, 6)`` means ``[6]``, and
+    slicing the rank-1 bound vector there would yield an empty const.
+
+    Args:
+        dims: The dims ``_shape_dims`` folded, outermost axis first.
+        rank: The declared rank those dims belong to.
+        start: ONNX ``start`` attribute, or None for its default.
+        end: ONNX ``end`` attribute, or None for its default.
+
+    Returns:
+        The selected dims, outermost axis first.
+
+    Raises:
+        NotImplementedError: If a window is asked for on a vector that does not
+            carry the declared rank.
+    """
+    if start is None and end is None:
+        return dims
+    if rank != len(dims):
+        raise NotImplementedError(
+            f"Shape start/end over {len(dims)} folded dims of a declared rank-{rank} tensor: "
+            "the importer collapsed axis(es) the window would have named - declare the tensor "
+            "at rank >= 3, or drop start/end"
+        )
+    s = 0 if start is None else int(start)
+    e = rank if end is None else int(end)
+    s = max(0, min(rank, rank + s if s < 0 else s))
+    e = max(0, min(rank, rank + e if e < 0 else e))
+    return dims[s:e]
+
+
+def _auto_pad(attrs: dict[str, Any]) -> str:
+    """Read ONNX's ``auto_pad`` as text, defaulting to ``NOTSET``.
+
+    ONNX stores a STRING attribute as bytes, so the previous
+    ``str(attrs.get("auto_pad", "NOTSET"))`` produced ``"b'NOTSET'"`` for a model
+    that spells the default out explicitly — comparing unequal and refusing a
+    perfectly ordinary graph as if it had asked for ``SAME_*``. Absent and
+    explicitly-``NOTSET`` must read the same, which is what ONNX's own default
+    says they are.
+
+    Args:
+        attrs: The node's attribute dict.
+
+    Returns:
+        The padding mode as a ``str``.
+    """
+    raw = attrs.get("auto_pad", "NOTSET")
+    if isinstance(raw, bytes):
+        return raw.decode()
+    return str(raw)
 
 
 def _require_no_attrs(op_type: str, attrs: dict[str, Any]) -> None:
