@@ -932,8 +932,16 @@ pub fn Vm(comptime Ctx: type) type {
                                     ") — rebuild with the matching -Dsolver_dir");
                             }
                         }
+                        // The cost is read through the ordinary operand path, so it may
+                        // be a baked constant in the embedded sidecar, whose bytes carry
+                        // no alignment guarantee (see linalg.zig's header) — while OSQP's
+                        // C entry takes a default-aligned pointer. Staging it here, where
+                        // n_vars is already comptime-known, keeps that requirement inside
+                        // qp.zig's `[]const f64` signature: one n_vars copy per tick.
                         const q_vec = node_input(g.nodes[0..], node, &workspace);
-                        qp.solve_qp(q_vec, out);
+                        var q_local: [sm.n_vars]f64 = undefined;
+                        for (&q_local, q_vec) |*dst, v| dst.* = v;
+                        qp.solve_qp(&q_local, out);
                     },
                 }
             }
@@ -1017,7 +1025,7 @@ pub fn Vm(comptime Ctx: type) type {
         ///
         /// Returns:
         ///     A fixed-length slice of `buf` covering the input node's slot.
-        fn node_input(nodes: []const g.Node, node: g.Node, buf: *[g.buf_len]f64) []const f64 {
+        fn node_input(nodes: []const g.Node, node: g.Node, buf: *[g.buf_len]f64) []align(1) const f64 {
             return node_input_at(nodes, node.inputs[0], buf);
         }
 
@@ -1030,7 +1038,7 @@ pub fn Vm(comptime Ctx: type) type {
         ///
         /// Returns:
         ///     A fixed-length slice of `buf` covering node `idx`'s `rows*cols` f64s.
-        fn node_input_at(nodes: []const g.Node, idx: usize, buf: *[g.buf_len]f64) []const f64 {
+        fn node_input_at(nodes: []const g.Node, idx: usize, buf: *[g.buf_len]f64) []align(1) const f64 {
             const n = nodes[idx];
             // .cst nodes live in the baked const_blob and are never copied into the
             // workspace (their switch arm is a no-op), so read them in place. This is

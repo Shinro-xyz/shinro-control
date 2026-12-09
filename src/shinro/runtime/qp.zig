@@ -15,7 +15,9 @@ const c = @cImport({ @cInclude("osqp.h"); });
 extern var solver: c.OSQPSolver;
 
 /// Solve the baked MPC QP with the given linear cost `q`, writing the full
-/// solution `u` into `out`. `q` and `out` must both be length n_vars.
+/// solution `u` into `out`. `q` and `out` must both be length n_vars, and `q`
+/// must be default-aligned: OSQP's C entry takes a plain `[*c]const f64`, so the
+/// VM stages the cost into an aligned local before calling here.
 pub fn solve_qp(q: []const f64, out: []f64) void {
     _ = c.osqp_update_data_vec(&solver, q.ptr, null, null);
     _ = c.osqp_solve(&solver);

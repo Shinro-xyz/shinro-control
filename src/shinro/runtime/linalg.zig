@@ -11,6 +11,12 @@
 // oracle's atol=1e-12, so LAPACK is unnecessary here.
 //
 // Inputs are slices; the VM hands out fixed-length slices of its buffer.
+// Operand slices are `[]align(1) const f64`, not `[]const f64`: a node's value
+// can be a baked constant living in the embedded sidecar (`@embedFile`), whose
+// bytes carry no alignment guarantee, so the read path is honest unaligned
+// loads rather than an `@alignCast` promise the linker does not keep. A slice
+// with a stronger alignment coerces down, so workspaces and stack locals pass
+// unchanged, and on x86-64/ARM64 the emitted elementwise loads are identical.
 // 
 //
 // Every kernel here returns its result by value (a fixed-size array) with one
@@ -47,7 +53,7 @@ const SIMD_MIN_K = @max(2 * SIMD_VL, 8);
 /// serial order as the scalar loop, so no reassociation is introduced — only
 /// the mul+add fusion differs, matching `dot`. `n < SIMD_VL` (and a target with
 /// no vector width) stays scalar, so small shapes are bit-identical everywhere.
-fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []const f64, b: []const f64, out: []f64) void {
+fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []align(1) const f64, b: []align(1) const f64, out: []f64) void {
     if (SIMD_VL <= 1 or n < SIMD_VL) {
         for (0..n) |j| {
             var s: f64 = 0.0;
@@ -91,7 +97,7 @@ fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []const f64, b: []cons
 ///
 /// Returns:
 ///     The flat `m*n` row-major result.
-pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []const f64, b: []const f64) [m * n]f64 {
+pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const f64, b: []align(1) const f64) [m * n]f64 {
     var out: [m * n]f64 = undefined;
     for (0..m) |i| rowMatVec(k, n, a[i * k ..][0..k], b, out[i * n ..][0..n]);
     return out;
@@ -116,7 +122,7 @@ pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []cons
 /// output element is a vector `dot`. This is the recurrent cells' hot path
 /// (`x·Wᵀ` and `h·Rᵀ`), where `k` is the input/hidden width — far above
 /// `SIMD_MIN_K`.
-pub fn matvec(comptime m: usize, comptime k: usize, comptime TB: type, a: []const TB, v: []const f64) [m]f64 {
+pub fn matvec(comptime m: usize, comptime k: usize, comptime TB: type, a: []align(1) const TB, v: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
     for (0..m) |i| out[i] = dot(k, TB, v, a[i * k ..][0..k]);
     return out;
@@ -139,7 +145,7 @@ pub fn matvec(comptime m: usize, comptime k: usize, comptime TB: type, a: []cons
 ///
 /// The single row of a row-major product, routed through the shared SIMD
 /// `rowMatVec` sweep (`n` is the vectorized axis).
-pub fn vecmat(comptime k: usize, comptime n: usize, v: []const f64, b: []const f64) [n]f64 {
+pub fn vecmat(comptime k: usize, comptime n: usize, v: []align(1) const f64, b: []align(1) const f64) [n]f64 {
     var out: [n]f64 = undefined;
     rowMatVec(k, n, v, b, &out);
     return out;
@@ -163,7 +169,7 @@ pub fn vecmat(comptime k: usize, comptime n: usize, v: []const f64, b: []const f
 ///
 /// Panics:
 ///     If a pivot is exactly zero (singular matrix).
-pub fn inv(comptime n: usize, a: []const f64) [n * n]f64 {
+pub fn inv(comptime n: usize, a: []align(1) const f64) [n * n]f64 {
     var m: [n * n]f64 = undefined;
     for (0..(n * n)) |i| m[i] = a[i];
     var out: [n * n]f64 = undefined;
@@ -212,7 +218,7 @@ pub fn inv(comptime n: usize, a: []const f64) [n * n]f64 {
 
 
 /// Elementwise sine: `out[i] = sin(a[i])`. 1-D input, same-length flat output.
-pub fn sin_vec (comptime m: usize, a:[]const f64) [m]f64{
+pub fn sin_vec (comptime m: usize, a:[]align(1) const f64) [m]f64{
     var out: [m]f64= undefined;
     for (0..m) |i| {
         out[i]=std.math.sin(a[i]);
@@ -221,7 +227,7 @@ pub fn sin_vec (comptime m: usize, a:[]const f64) [m]f64{
 }
 
 /// Elementwise cosine: `out[i] = cos(a[i])`. 1-D input, same-length flat output.
-pub fn cos_vec(comptime m: usize, a:[]const f64) [m]f64{
+pub fn cos_vec(comptime m: usize, a:[]align(1) const f64) [m]f64{
     var out: [m]f64 = undefined;
     for (0..m) |i| {
         out[i]=std.math.cos(a[i]);
@@ -230,7 +236,7 @@ pub fn cos_vec(comptime m: usize, a:[]const f64) [m]f64{
 }
 
 /// Elementwise ReLU: `out[i] = max(a[i], 0)`. Shape-preserving.
-pub fn relu(comptime m:usize, a:[]const f64) [m]f64{
+pub fn relu(comptime m:usize, a:[]align(1) const f64) [m]f64{
     var out: [m]f64=undefined;
     for (0..m) |i| {
         out[i]= @max(0.0,a[i]);
@@ -239,7 +245,7 @@ pub fn relu(comptime m:usize, a:[]const f64) [m]f64{
 }
 
 /// Elementwise exponential: `out[i] = exp(a[i])`. Shape-preserving.
-pub fn elementwise_exponential (comptime m:usize,a:[]const f64) [m]f64{
+pub fn elementwise_exponential (comptime m:usize,a:[]align(1) const f64) [m]f64{
     var out: [m]f64=undefined;
 
     for (0..m) |i| {
@@ -250,7 +256,7 @@ pub fn elementwise_exponential (comptime m:usize,a:[]const f64) [m]f64{
 
 /// Integer matrix power `A^p` for an `n`x`n` row-major matrix: repeated
 /// `matmul` starting from the identity (`p = 0` yields the identity).
-pub fn matrix_power (comptime n:usize, a:[]const f64, comptime p: usize) [n*n]f64{
+pub fn matrix_power (comptime n:usize, a:[]align(1) const f64, comptime p: usize) [n*n]f64{
     var result: [n*n]f64 = undefined;
 
     // making the identuity matrix to make the matmul operations work
@@ -273,7 +279,7 @@ pub fn matrix_power (comptime n:usize, a:[]const f64, comptime p: usize) [n*n]f6
 }
 
 /// Elementwise hyperbolic tangent: `out[i] = tanh(a[i])`. Shape-preserving.
-pub fn tanh (comptime m: usize, a: []const f64) [m]f64 {
+pub fn tanh (comptime m: usize, a: []align(1) const f64) [m]f64 {
     var result: [m]f64= undefined;
 
     for (0..m) |i| {
@@ -284,7 +290,7 @@ pub fn tanh (comptime m: usize, a: []const f64) [m]f64 {
 
 /// Index of the maximum element (`np.argmax` semantics: ties resolve to the
 /// first/lowest index).
-pub fn argmax (comptime m: usize, a:[]const f64) usize {
+pub fn argmax (comptime m: usize, a:[]align(1) const f64) usize {
     var best: usize = 0;
     for (0..m) |i| {
         if (a[i]>a[best]) {
@@ -300,7 +306,7 @@ pub fn argmax (comptime m: usize, a:[]const f64) usize {
 /// wins the comparison and poisons the result — mirror that (a plain
 /// `if (v < best)` would silently ignore NaNs, diverging from the oracle on
 /// NaN feeds).
-pub fn min_all (comptime m: usize, a: []const f64) [1]f64 {
+pub fn min_all (comptime m: usize, a: []align(1) const f64) [1]f64 {
     var best: f64 = a[0];
     for (1..m) |i| {
         const v = a[i];
@@ -310,7 +316,7 @@ pub fn min_all (comptime m: usize, a: []const f64) [1]f64 {
 }
 
 /// Minimum down each column: (rows, cols) -> (cols,), numpy `min(axis=0)`.
-pub fn min_axis0 (comptime rows: usize, comptime cols: usize, a: []const f64) [cols]f64 {
+pub fn min_axis0 (comptime rows: usize, comptime cols: usize, a: []align(1) const f64) [cols]f64 {
     var out: [cols]f64 = undefined;
     for (0..cols) |j| {
         var best = a[j];
@@ -324,7 +330,7 @@ pub fn min_axis0 (comptime rows: usize, comptime cols: usize, a: []const f64) [c
 }
 
 /// Minimum across each row: (rows, cols) -> (rows,), numpy `min(axis=1)`.
-pub fn min_axis1 (comptime rows: usize, comptime cols: usize, a: []const f64) [rows]f64 {
+pub fn min_axis1 (comptime rows: usize, comptime cols: usize, a: []align(1) const f64) [rows]f64 {
     var out: [rows]f64 = undefined;
     for (0..rows) |i| {
         var best = a[i * cols];
@@ -381,7 +387,7 @@ pub fn onehot (comptime depth: usize, idx:usize) [depth]f64{
 /// An f32 weight is widened to f64 **per vector lane** (one `@floatCast` per
 /// `SIMD_VL` elements, not per element), so the accumulation stays f64 and the
 /// result is identical to the f64 path while the weight bytes are halved.
-fn dot(comptime len: usize, comptime TB: type, a: []const f64, b: []const TB) f64 {
+fn dot(comptime len: usize, comptime TB: type, a: []align(1) const f64, b: []align(1) const TB) f64 {
     if (len < SIMD_MIN_K or SIMD_VL <= 1) {
         var s: f64 = 0.0;
         for (0..len) |p| s += a[p] * @as(f64, @floatCast(b[p]));
@@ -415,9 +421,9 @@ fn dot(comptime len: usize, comptime TB: type, a: []const f64, b: []const TB) f6
 pub fn gemm (
      comptime m: usize,comptime k: usize,comptime n: usize,comptime alpha:f64,comptime beta:f64,comptime transB: bool,
      comptime TB: type,
-     a:[]const f64,
-     b:[]const TB,
-     c:[]const f64,
+     a:[]align(1) const f64,
+     b:[]align(1) const TB,
+     c:[]align(1) const f64,
      comptime c_len:usize
  ) [m*n]f64 {
      var out: [m*n]f64 = undefined;
@@ -445,7 +451,7 @@ pub fn gemm (
 /// This is the ONNX ``Sigmoid`` activation. The negation folds into the exp
 /// argument, so the kernel needs no intermediate buffer and stays a
 /// fixed-size stack array like every other linalg kernel.
-pub fn sigmoid(comptime m: usize, a: []const f64) [m]f64 {
+pub fn sigmoid(comptime m: usize, a: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
     for (0..m) |i| {
         out[i] = 1.0 / (1.0 + std.math.exp(-a[i]));
@@ -464,7 +470,7 @@ pub fn sigmoid(comptime m: usize, a: []const f64) [m]f64 {
 /// A 1-D vector is a single row: callers pass ``rows = 1, cols = n``. Inputs
 /// are expected to be pre-scaled by temperature (the kernel carries none). An
 /// all-(-inf) row yields NaN, matching numpy.
-pub fn softmax_rows(comptime rows: usize, comptime cols: usize, a: []const f64) [rows * cols]f64 {
+pub fn softmax_rows(comptime rows: usize, comptime cols: usize, a: []align(1) const f64) [rows * cols]f64 {
     var out: [rows * cols]f64 = undefined;
     for (0..rows) |i| {
         const base = i * cols;
@@ -489,7 +495,7 @@ pub fn softmax_rows(comptime rows: usize, comptime cols: usize, a: []const f64) 
 /// from it by at most ~4.7e-4 absolute (worst near |x| ~ 2.7) and the same
 /// formula is used by ``numpy``/``torch`` (``approximate="tanh"``), so oracle
 /// parity is exact.
-pub fn gelu(comptime m: usize, a: []const f64) [m]f64 {
+pub fn gelu(comptime m: usize, a: []align(1) const f64) [m]f64 {
     const c: f64 = std.math.sqrt(2.0 / std.math.pi); // sqrt(2/pi)
     var out: [m]f64 = undefined;
     for (0..m) |i| {
@@ -503,7 +509,7 @@ pub fn gelu(comptime m: usize, a: []const f64) [m]f64 {
 /// (exp(a[i]) - 1)`. `alpha` comes from the ONNX op's attribute (default
 /// 1.0) and is comptime-baked per node by the lowerer, so it folds into the
 /// node's switch arm. Shape-preserving.
-pub fn elu(comptime m: usize, comptime alpha: f64, a: []const f64) [m]f64 {
+pub fn elu(comptime m: usize, comptime alpha: f64, a: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
     for (0..m) |i| {
         const x = a[i];
@@ -551,12 +557,12 @@ pub fn lstm_cell(
     comptime H: usize,
     comptime I: usize,
     comptime TB: type,
-    x: []const f64,
-    w: []const TB,
-    r: []const TB,
-    b: []const f64,
-    h_prev: []const f64,
-    c_prev: []const f64,
+    x: []align(1) const f64,
+    w: []align(1) const TB,
+    r: []align(1) const TB,
+    b: []align(1) const f64,
+    h_prev: []align(1) const f64,
+    c_prev: []align(1) const f64,
 ) [2 * H]f64 {
     const gx = matvec(4 * H, I, TB, w, x); // x·Wᵀ
     const gh = matvec(4 * H, H, TB, r, h_prev); // h·Rᵀ
@@ -598,11 +604,11 @@ pub fn gru_cell(
     comptime I: usize,
     comptime lbr: bool,
     comptime TB: type,
-    x: []const f64,
-    w: []const TB,
-    r: []const TB,
-    b: []const f64,
-    h_prev: []const f64,
+    x: []align(1) const f64,
+    w: []align(1) const TB,
+    r: []align(1) const TB,
+    b: []align(1) const f64,
+    h_prev: []align(1) const f64,
 ) [H]f64 {
     const gx = matvec(3 * H, I, TB, w, x); // x·Wᵀ
     const gh = matvec(3 * H, H, TB, r, h_prev); // h·Rᵀ
@@ -655,11 +661,11 @@ pub fn rnn_cell(
     comptime H: usize,
     comptime I: usize,
     comptime TB: type,
-    x: []const f64,
-    w: []const TB,
-    r: []const TB,
-    b: []const f64,
-    h_prev: []const f64,
+    x: []align(1) const f64,
+    w: []align(1) const TB,
+    r: []align(1) const TB,
+    b: []align(1) const f64,
+    h_prev: []align(1) const f64,
 ) [H]f64 {
     const gx = matvec(H, I, TB, w, x); // x·Wᵀ
     const gh = matvec(H, H, TB, r, h_prev); // h·Rᵀ
@@ -689,7 +695,7 @@ fn sigmoid1(x: f64) f64 {
 ///     src: Length of `x` (comptime, for negative-index normalization).
 ///     x: Flat source vector.
 ///     idx: Flat index buffer; values are truncated toward zero.
-pub fn gather_index(comptime n: usize, comptime src: usize, x: []const f64, idx: []const f64) [n]f64 {
+pub fn gather_index(comptime n: usize, comptime src: usize, x: []align(1) const f64, idx: []align(1) const f64) [n]f64 {
     var out: [n]f64 = undefined;
     for (0..n) |j| out[j] = x[normalize_index(idx[j], src)];
     return out;
@@ -701,7 +707,7 @@ pub fn gather_index(comptime n: usize, comptime src: usize, x: []const f64, idx:
 ///     n_rows: Rows in the index buffer / in the result.
 ///     cols: Columns per row (unchanged by the selection).
 ///     src_rows: Rows in `x` (comptime, for negative-index normalization).
-pub fn gather_rows(comptime n_rows: usize, comptime cols: usize, comptime src_rows: usize, x: []const f64, idx: []const f64) [n_rows * cols]f64 {
+pub fn gather_rows(comptime n_rows: usize, comptime cols: usize, comptime src_rows: usize, x: []align(1) const f64, idx: []align(1) const f64) [n_rows * cols]f64 {
     var out: [n_rows * cols]f64 = undefined;
     for (0..n_rows) |i| {
         const r = normalize_index(idx[i], src_rows);
@@ -716,7 +722,7 @@ pub fn gather_rows(comptime n_rows: usize, comptime cols: usize, comptime src_ro
 ///     rows: Rows in `x` / in the result.
 ///     n_cols: Columns in the index buffer / in the result.
 ///     src_cols: Columns in `x` (comptime, for negative-index normalization).
-pub fn gather_cols(comptime rows: usize, comptime n_cols: usize, comptime src_cols: usize, x: []const f64, idx: []const f64) [rows * n_cols]f64 {
+pub fn gather_cols(comptime rows: usize, comptime n_cols: usize, comptime src_cols: usize, x: []align(1) const f64, idx: []align(1) const f64) [rows * n_cols]f64 {
     var out: [rows * n_cols]f64 = undefined;
     for (0..rows) |i| {
         for (0..n_cols) |j| {
@@ -764,7 +770,7 @@ fn normalize_index(raw: f64, comptime len: usize) usize {
 /// The numpy mirror in ``shinro.codegen.ops._layernorm`` must evaluate the same
 /// expression in the same order (``(x - mean) * (1/sqrt(var + eps)) * scale +
 /// bias``) so the three-way oracle (numpy / interpreter / .so) agrees.
-pub fn layernorm_rows(comptime rows:usize, comptime cols:usize, a:[]const f64, scale:[]const f64, bias:[]const f64, comptime eps:f64) [rows*cols]f64 {
+pub fn layernorm_rows(comptime rows:usize, comptime cols:usize, a:[]align(1) const f64, scale:[]align(1) const f64, bias:[]align(1) const f64, comptime eps:f64) [rows*cols]f64 {
     var out:[rows*cols]f64 = undefined;
     for (0..rows) |i| {
         //stride is the same as column lengths since matrices are row major
@@ -797,7 +803,7 @@ pub fn layernorm_rows(comptime rows:usize, comptime cols:usize, a:[]const f64, s
 ///
 /// The accumulation subtracts products of the already-computed factor `out`
 /// (L[i][k]*L[j][k]), never the original matrix.
-pub fn cholesky(comptime n: usize, a: []const f64) [n * n]f64 {
+pub fn cholesky(comptime n: usize, a: []align(1) const f64) [n * n]f64 {
     var out: [n * n]f64 = undefined;
     for (0..n) |i| {
         for (0..i + 1) |j| {
@@ -867,9 +873,9 @@ pub fn attention(
     comptime seq_len: usize,
     comptime head_dim: usize,
     comptime scale_arg: f64,
-    q: []const f64,
-    k: []const f64,
-    v: []const f64,
+    q: []align(1) const f64,
+    k: []align(1) const f64,
+    v: []align(1) const f64,
     out: *[seq_len * heads * head_dim]f64,
 ) void {
     const w = heads * head_dim; // token row stride
