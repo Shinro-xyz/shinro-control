@@ -165,7 +165,7 @@ pub fn Pool2d(comptime cfg: Pool2dConfig) type {
         /// value. An average whose divisor is zero (only reachable when the pad
         /// exceeds the window, which the fit gate does not forbid) contributes
         /// nothing rather than a NaN.
-        fn reduce(x: []const f64, plane: usize, y0: isize, x0: isize) f64 {
+        fn reduce(x: []align(1) const f64, plane: usize, y0: isize, x0: isize) f64 {
             const h_in_i: isize = @intCast(h_in);
             const w_in_i: isize = @intCast(w_in);
             const pad_h_i: isize = @intCast(pad[0]);
@@ -204,7 +204,7 @@ pub fn Pool2d(comptime cfg: Pool2dConfig) type {
         /// `out.len` must be `out_len`; the caller pins that at comptime (see
         /// `PoolType` in lower.zig), because a slice carries no length to check
         /// against a comptime constant.
-        pub fn forward(x: []const f64, out: []f64) void {
+        pub fn forward(x: []align(1) const f64, out: []f64) void {
             for (0..channel_in) |c| {
                 const plane = c * spatial_in;
                 for (0..h_out) |py| {

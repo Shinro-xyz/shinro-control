@@ -23,11 +23,14 @@ both are registry-driven and need no per-op edit.
 ## Procedure
 
 1. **Finish the kernel first** in `src/shinro/runtime/linalg.zig`. House
-   conventions: comptime dimensions, `[]const f64` flat row-major buffers,
-   return a fixed array **by value** (`[m*n]f64`), runtime `for` loops over
-   comptime-known bounds (never `inline for` for element loops), and a `///`
-   doc comment stating the exact arithmetic contract. It must compile before
-   you wire it: `zig build test --build-file src/shinro/runtime/build.zig`.
+   conventions: comptime dimensions, `[]align(1) const f64` flat row-major
+   operand slices (never `[]const f64` — a value can be a baked constant in the
+   embedded sidecar, whose bytes carry no alignment guarantee; a stronger
+   alignment coerces down so nothing else changes), return a fixed array **by
+   value** (`[m*n]f64`), runtime `for` loops over comptime-known bounds (never
+   `inline for` for element loops), and a `///` doc comment stating the exact
+   arithmetic contract. It must compile before you wire it: `zig build test
+   --build-file src/shinro/runtime/build.zig`.
    The one sanctioned exception to the by-value rule is an op whose result *is*
    the node's output slot and is large enough that a returned copy doubles the
    peak: `attention` writes `out: *[n]f64` instead (`linalg.zig`'s header states

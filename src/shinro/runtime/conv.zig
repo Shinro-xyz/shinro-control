@@ -181,7 +181,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// one comparison per tap rather than two. At `kernel_h == 1` (a 1-D
         /// convolution) both loops are trip-count 1 and the whole walk folds to the
         /// one-dimensional one.
-        pub fn im2col(x: []const f64, cols: *[cols_len]f64) void {
+        pub fn im2col(x: []align(1) const f64, cols: *[cols_len]f64) void {
             const h_in_i: isize = @intCast(h_in);
             const w_in_i: isize = @intCast(w_in);
             for (0..h_out) |py| {
@@ -226,9 +226,9 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// which convention the weight was baked for.
         pub fn apply(
             comptime TB: type,
-            x: []const f64,
-            w: []const TB,
-            b: []const f64,
+            x: []align(1) const f64,
+            w: []align(1) const TB,
+            b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
         ) [cout_s * spatial_out]f64 {
@@ -268,9 +268,9 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// convolution.
         pub fn forward(
             comptime TB: type,
-            x: []const f64,
-            w: []const TB,
-            b: []const f64,
+            x: []align(1) const f64,
+            w: []align(1) const TB,
+            b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
         ) [channel_out * spatial_out]f64 {
@@ -280,12 +280,12 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             }
             var out: [channel_out * spatial_out]f64 = undefined;
             for (0..groups) |si| {
-                const xs: []const f64 = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
-                const bs: []const f64 = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
+                const xs: []align(1) const f64 = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
+                const bs: []align(1) const f64 = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
                 // Shared: the same rows for every group. Grouped: this group's own
                 // block, so the blob is (channel_out, patch_len) and grows with the
                 // group count the way torch's weight does.
-                const ws: []const TB = if (shared)
+                const ws: []align(1) const TB = if (shared)
                     w[0 .. cout_s * patch_len]
                 else
                     w[si * cout_s * patch_len ..][0 .. cout_s * patch_len];
