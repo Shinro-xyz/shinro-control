@@ -195,6 +195,107 @@ fn PoolType(comptime g: anytype, comptime node: anytype) type {
     return C;
 }
 
+/// Resolved comptime geometry for one attention node.
+const AttnGeom = struct {
+    heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+    scale: f64,
+    /// Element count of the output slot: `heads*seq_len*head_dim` =
+    /// `seq_len*heads*head_dim` (attention is shape-preserving).
+    out_len: usize,
+};
+
+/// Resolve an attention node's comptime geometry and pin it against the traced
+/// shapes.
+///
+/// Encoder-only, so there is a single token axis: the query and key lengths are
+/// the same `seq_len`, and there is no mask, no kv-cache and no recurrent state.
+///
+/// Operands are flat, so their length is all they carry — `seq_len` from the
+/// baked table is what splits that length into tokens, exactly as conv's
+/// `spatial_w` splits its input. A 1-D (`vec`) operand is therefore legal (and is
+/// what a single-token `gemm` projection of a `vec` activation produces), while a
+/// 2-D one must agree with the declared token axis. `heads` then splits the
+/// per-token width.
+///
+/// Every gate below names the declaration that must change, because a wrong
+/// geometry here would read the wrong head block out of a flat buffer and still
+/// produce plausible-looking numbers. Keeping the gates here (not in the kernel)
+/// means the arm cannot run a block the graph did not describe.
+///
+/// Named for the geometry it returns, not `…Type` like its neighbours: `ConvType`
+/// and `PoolType` are type factories (they instantiate a parameterised kernel),
+/// while attention needs five numbers and no instantiation at all — the kernel is
+/// one monomorphic function, which is why there is no `attn.zig` either.
+fn attnGeom(comptime g: anytype, comptime node: anytype) AttnGeom {
+    const q_n = g.nodes[node.inputs[0]];
+    const k_n = g.nodes[node.inputs[1]];
+    const v_n = g.nodes[node.inputs[2]];
+    // Three scalar attrs and no flags, so aux is the baked-table index straight
+    // through (unlike conv's `aux / 2` and pool's `aux / 8`).
+    const idx = node.aux;
+    const heads: usize = comptime @intFromFloat(g.attn_heads[idx]);
+    const seq_len: usize = comptime @intFromFloat(g.attn_seq_len[idx]);
+
+    // A flat operand's length is the only geometry fact it carries: `rows*cols`
+    // is the element count whether the node is `vec` (n, 1) or 2-D (l, w).
+    const q_len = q_n.rows * q_n.cols;
+    // `@max` guards the divisions below; a zero is refused by the gates, so the
+    // quotient is never used in that case.
+    const w = q_len / @max(seq_len, 1); // features per token = heads*head_dim
+    const head_dim = w / @max(heads, 1);
+
+    comptime {
+        if (heads < 1 or seq_len < 1) @compileError(
+            "attn: heads and seq_len must be >= 1 — both are declarations, not defaults",
+        );
+        if (q_len % @max(seq_len, 1) != 0) @compileError(
+            "attn: the operand length must divide by seq_len — the token count is declared, never inferred",
+        );
+        if (!q_n.vec and q_n.rows != seq_len) @compileError(
+            "attn: q's (rows, cols) token axis disagrees with the declared seq_len",
+        );
+        // Rank agreement, in both directions. The numpy oracle refuses a mixed-rank
+        // emit, so the VM must too: a flat k next to 2-D q has no declared token
+        // axis to split on, and a flat output over a 2-D block would compile into a
+        // graph whose interpret() reference raises — every oracle gate downstream
+        // would then blame the wrong side.
+        if (q_n.vec != k_n.vec or q_n.vec != v_n.vec) @compileError(
+            "attn: q, k and v must all be 1-D or all 2-D — a flat operand has no token axis to split on",
+        );
+        if (node.vec != q_n.vec) @compileError(
+            "attn: the output rank must mirror the operand rank (attention is shape-preserving)",
+        );
+        if (k_n.rows * k_n.cols != q_len or v_n.rows * v_n.cols != q_len) @compileError(
+            "attn: q, k and v must carry the same number of values",
+        );
+        // Encoder-only: k and v are the same token axis as q, so a 2-D k/v that
+        // names a different number of rows is a decoder's length mismatch. No
+        // kv-cache and no mask exist here to make it legal.
+        if ((!k_n.vec and k_n.rows != seq_len) or (!v_n.vec and v_n.rows != seq_len)) @compileError(
+            "attn: k and v must name the same token axis as q (encoder-only: one seq_len, no kv-cache)",
+        );
+        if (w % @max(heads, 1) != 0) @compileError(
+            "attn: heads*head_dim per token must divide by heads — both are declarations, not guesses",
+        );
+        if (node.rows * node.cols != q_len) @compileError(
+            "attn: the output slot must carry the operand's values — attention is shape-preserving",
+        );
+        if (!node.vec and node.rows != seq_len) @compileError(
+            "attn: the declared output token axis disagrees with seq_len",
+        );
+    }
+
+    return .{
+        .heads = heads,
+        .seq_len = seq_len,
+        .head_dim = head_dim,
+        .scale = g.attn_scale[idx],
+        .out_len = seq_len * w,
+    };
+}
+
 /// Instantiate the comptime graph VM over a context type.
 ///
 /// `Ctx` is a namespace (typically `struct { pub const graph = …; pub const sm =
@@ -732,6 +833,26 @@ pub fn Vm(comptime Ctx: type) type {
                             const res = la.rnn_cell(H, I, f64, x, w, r, b, h_prev);
                             for (0..node.rows * node.cols) |j| out[j] = res[j];
                         }
+                    },
+                    // .attn — one fused bidirectional (encoder) multi-head attention
+                    // block over a fixed token axis. Geometry, the operand gates and
+                    // the output-slot gate all live in attnGeom, so this arm cannot
+                    // run a block the graph did not declare. Operands are token-major
+                    // (seq_len, heads*head_dim) — the layout a gemm(transB=true)
+                    // projection produces — and the destination is this node's own
+                    // workspace slot, so the kernel writes it in place and the arm
+                    // copies nothing (the one linalg kernel with an out-parameter
+                    // rather than a by-value return; see linalg.zig's header).
+                    .attn => {
+                        const q = node_input(g.nodes[0..], node, &workspace);
+                        const k = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                        const v = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                        const A = comptime attnGeom(g, node);
+                        // `out.len == A.out_len` by construction: the slot is sized by
+                        // the node's own (gated) shape. Both are thin pointers, and
+                        // f64 alignment is already inside the workspace's.
+                        const dst: *[A.out_len]f64 = @ptrCast(out.ptr);
+                        la.attention(A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
                     },
                     // .concat — join operands along `node.aux` (0 = leading axis,
                     // 1 = trailing axis of a 2-D tensor) by copying into the output

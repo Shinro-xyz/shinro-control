@@ -762,6 +762,97 @@ def _layernorm(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.n
     return (x - mean) * (1.0 / np.sqrt(var + eps)) * scale + bias
 
 
+@register_op(
+    "attn",
+    vm=VmOp(attrs=(AttrSpec("heads", 0), AttrSpec("seq_len", 0), AttrSpec("scale", -1.0))),
+    trace=TraceSpec(params=lambda q, k, v, *, heads, seq_len, scale=-1.0: None),
+)
+def _attn(node: Node, values: dict[int, np.ndarray], inputs: dict[str, np.ndarray]) -> np.ndarray:
+    """Bidirectional multi-head attention, encoder-only (the numpy oracle).
+
+    Operands are token-major ``(seq_len, heads*head_dim)`` — the layout a
+    ``gemm(transB=True)`` QKV projection produces — and the result has that
+    shape, so an encoder block needs no permutation node (the VM has no rank-3
+    transpose). Head ``h`` owns the **last-axis** column block
+    ``[h*head_dim, (h+1)*head_dim)`` of every row.
+
+    ``heads`` and ``seq_len`` are **declared**, never inferred — and they carry no
+    schema default on purpose, so an emit that forgets one refuses instead of
+    silently computing a valid 1-head block. A flat ``seq_len*heads*head_dim`` is
+    ambiguous (a 16-token 2-head block and a 4-token 8-head block are both 32
+    values), so every disagreement with the operands is an error rather than a
+    reshape. ``head_dim`` is the pinned quotient. ``scale < 0`` selects torch's
+    default ``1/sqrt(head_dim)``; ``0`` is the literal no-scaling case (which is
+    uniform attention over the keys, an exact closed form, not a sentinel).
+
+    A 1-D operand is legal and is split by the declared ``seq_len`` — the role
+    conv's ``spatial_w`` plays — and the result then mirrors that rank, the vec
+    contract pooling follows. All three operands must agree on rank: a flat key
+    tensor next to 2-D queries has no defined token axis.
+
+    Encoder-only is a real restriction, not a default: there is no mask, no
+    kv-cache and no recurrence, so the op is a pure function of its three
+    operands. The Zig mirror is ``linalg.attention``.
+    """
+    q = np.asarray(values[node.inputs[0]], dtype=np.float64)
+    k = np.asarray(values[node.inputs[1]], dtype=np.float64)
+    v = np.asarray(values[node.inputs[2]], dtype=np.float64)
+    heads = int(node.attrs.get("heads", 0))
+    seq_len = int(node.attrs.get("seq_len", 0))
+    scale = float(node.attrs.get("scale", -1.0))
+
+    if heads < 1 or seq_len < 1:
+        raise ValueError(f"attn: heads={heads} / seq_len={seq_len} must be >= 1")
+    if q.ndim not in (1, 2) or k.ndim != q.ndim or v.ndim != q.ndim:
+        raise ValueError(
+            f"attn: q/k/v must all be 1-D or all 2-D; got q{q.shape}, k{k.shape}, v{v.shape}"
+        )
+    # 1-D operands: `seq_len` splits the flat buffer, like conv's spatial_w.
+    vec = q.ndim == 1
+    if vec:
+        if q.size % seq_len != 0:
+            raise ValueError(
+                f"attn: a flat q of {q.size} values does not divide by seq_len={seq_len} — the token "
+                "count is declared, never inferred from the flat length"
+            )
+        q, k, v = (t.reshape(seq_len, -1) for t in (q, k, v))
+    if q.shape[0] != seq_len:
+        raise ValueError(
+            f"attn: q of shape {q.shape} does not name seq_len={seq_len} as its token axis — the "
+            "token count is declared, never inferred from the element count"
+        )
+    if q.shape[1] % heads != 0:
+        raise ValueError(f"attn: {q.shape[1]} feature column(s) do not divide by heads={heads}")
+    if k.shape != q.shape or v.shape != q.shape:
+        raise ValueError(
+            f"attn: q/k/v must share shape (seq_len, heads*head_dim); got q={q.shape}, "
+            f"k={k.shape}, v={v.shape}"
+        )
+    head_dim = q.shape[1] // heads
+
+    if scale < 0.0:
+        scale = 1.0 / np.sqrt(head_dim)
+    # (heads, seq_len, head_dim): the head split is the LAST axis, because the
+    # operand is token-major. Transposing it here is what the Zig kernel does by
+    # striding (token stride == heads*head_dim) instead of materializing.
+    q3, k3, v3 = (t.reshape(seq_len, heads, head_dim).transpose(1, 0, 2) for t in (q, k, v))
+    scores = scale * np.einsum("hqd,hkd->hqk", q3, k3)
+    e = np.exp(scores - np.max(scores, axis=-1, keepdims=True))
+    p = e / np.sum(e, axis=-1, keepdims=True)
+    out = np.einsum("hqk,hkd->hqd", p, v3).transpose(1, 0, 2).reshape(seq_len, heads * head_dim)
+    if vec:
+        out = out.reshape(-1)
+    # `node.shape` is empty on the trace-time shape probe (trace_backend._handler_shape
+    # and the importer both build one), which asks only "what shape comes out" — so
+    # the declaration is compared only when there is one to compare.
+    if node.shape and tuple(node.shape) != out.shape:
+        raise ValueError(
+            f"attn: declared output {tuple(node.shape)} is not the operand shape {out.shape} — "
+            "attention is shape-preserving (the rank follows the operand's)"
+        )
+    return out
+
+
 # ─── recurrent cells (one fused step; ONNX LSTM/GRU/RNN semantics) ────────
 #
 # Each handler is the numpy mirror of one runtime/linalg.zig kernel, so the

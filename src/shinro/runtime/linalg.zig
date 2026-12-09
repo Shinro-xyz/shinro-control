@@ -12,6 +12,15 @@
 //
 // Inputs are slices; the VM hands out fixed-length slices of its buffer.
 // 
+//
+// Every kernel here returns its result by value (a fixed-size array) with one
+// exception: `attention` writes into a caller-provided `*[n]f64` destination,
+// because that destination *is* the node's output slot — returning an encoder
+// block's output by value would double the peak and add a full copy (2 MB at
+// 512 tokens x 8 heads x 64 dims). Kernels that instead need memory the graph
+// must size globally (conv's im2col window matrix) or a windowed geometry
+// vocabulary (pool) live in their own modules; see runtime/conv.zig and
+// runtime/pool.zig for that boundary.
 
 const std= @import("std");
 
@@ -807,4 +816,86 @@ pub fn cholesky(comptime n: usize, a: []const f64) [n * n]f64 {
         }
     }
     return out;
+}
+
+// ─── attention (bidirectional encoder block) ──────────────────────────────
+
+/// One fused multi-head scaled-dot-product attention block, **encoder-only**.
+///
+/// Bidirectional: every token queries every token, so the query and key lengths
+/// are the same `seq_len` and there is no mask, no kv-cache and no recurrence —
+/// the op is a pure function of its three operands, exactly like `conv`.
+///
+/// Layout is token-major ``(seq_len, heads*head_dim)``, which is what a
+/// ``gemm(transB = true)`` QKV projection already produces, so an encoder block
+/// composes with no permutation node (the VM has no rank-3 transpose). Head `h`
+/// owns columns ``[h*head_dim, (h+1)*head_dim)`` of every row, so the token
+/// stride is ``heads*head_dim``.
+///
+/// Per head: ``scores = scale * Q_h K_hᵀ``, a last-axis softmax per query row
+/// (the ``softmax_rows`` kernel, shared with the ``softmax`` op), then ``P V_h``.
+/// The scaled scores are never materialized as a ``seq_len x seq_len`` matrix —
+/// one query row lives in a ``[seq_len]`` buffer — so the extra memory is
+/// O(seq_len), comptime-sized like every other local in this file: two
+/// ``[seq_len]`` rows per head iteration (the scores and the row the softmax
+/// construction returns), which is what an im2col window matrix is *not* — that
+/// one is per-image and has to be sized by the graph (see ``conv.zig``).
+///
+/// ``scale_arg < 0`` selects torch's default ``1/sqrt(head_dim)``, folded at
+/// comptime. ``0`` is *not* that sentinel: it means no scaling at all, which is
+/// uniform attention over the keys (an exact closed form, and a useful cell).
+///
+/// Args:
+///     heads: Attention heads (comptime) — the column-block count.
+///     seq_len: Tokens in the sequence (comptime). The flat operand carries
+///         ``seq_len*heads*head_dim`` values only, so the split must be
+///         declared, never inferred.
+///     head_dim: Features per head (comptime).
+///     scale_arg: Score scale applied before the softmax shift; ``< 0`` means
+///         ``1/sqrt(head_dim)``.
+///     q: ``(seq_len, heads*head_dim)`` queries, row-major.
+///     k: ``(seq_len, heads*head_dim)`` keys.
+///     v: ``(seq_len, heads*head_dim)`` values.
+///     out: ``(seq_len, heads*head_dim)`` destination, written in full.
+///
+/// Contract:
+///     ``out`` must not alias ``q``, ``k`` or ``v`` — it is written while they
+///     are read. The VM gives every node its own workspace slot, which is what
+///     makes that safe; do not call this with overlapping buffers.
+pub fn attention(
+    comptime heads: usize,
+    comptime seq_len: usize,
+    comptime head_dim: usize,
+    comptime scale_arg: f64,
+    q: []const f64,
+    k: []const f64,
+    v: []const f64,
+    out: *[seq_len * heads * head_dim]f64,
+) void {
+    const w = heads * head_dim; // token row stride
+    const scale: f64 = if (scale_arg >= 0.0) scale_arg
+        else 1.0 / std.math.sqrt(@as(f64, @floatFromInt(head_dim)));
+
+    for (0..heads) |h| {
+        const off = h * head_dim;
+        var p: [seq_len]f64 = undefined;
+        for (0..seq_len) |i| {
+            // This query row's scores against every key, for this head. Each dot
+            // runs over contiguous head_dim floats, so it routes through the
+            // SIMD `dot` for a policy-sized head width (>= SIMD_MIN_K).
+            for (0..seq_len) |j| {
+                p[j] = scale * dot(head_dim, f64, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]);
+            }
+            // The existing softmax kernel, one row — no second implementation to
+            // keep in step. The call's result location is `pr`, so the returned
+            // row is constructed there rather than copied.
+            const pr: [seq_len]f64 = softmax_rows(1, seq_len, &p);
+            // out_row = P V_h, written straight into the destination slot.
+            for (0..head_dim) |t| {
+                var acc: f64 = 0.0;
+                for (0..seq_len) |j| acc += pr[j] * v[j * w + off + t];
+                out[i * w + off + t] = acc;
+            }
+        }
+    }
 }

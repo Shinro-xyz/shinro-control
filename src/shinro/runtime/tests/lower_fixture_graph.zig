@@ -42,6 +42,7 @@ pub const Op = enum {
     clip,
     conv,
     pool,
+    attn,
     where_op,
     any,
     copy,

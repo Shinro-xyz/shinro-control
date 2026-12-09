@@ -28,6 +28,10 @@ both are registry-driven and need no per-op edit.
    comptime-known bounds (never `inline for` for element loops), and a `///`
    doc comment stating the exact arithmetic contract. It must compile before
    you wire it: `zig build test --build-file src/shinro/runtime/build.zig`.
+   The one sanctioned exception to the by-value rule is an op whose result *is*
+   the node's output slot and is large enough that a returned copy doubles the
+   peak: `attention` writes `out: *[n]f64` instead (`linalg.zig`'s header states
+   the boundary — graph-sized buffers still belong in their own module).
 
 2. **Pin down the contract**: number of inputs, output shape, and whether it
    has f64 scalar parameters. f64 scalars can **not** ride in the node's
@@ -88,22 +92,31 @@ both are registry-driven and need no per-op edit.
    add an `emit_*` method (or route an existing decomposition at the new fused
    op).
 
-9. **Verify**: `make lint` → `zig build test --build-file src/shinro/runtime/build.zig`
-   → `python3 -m pytest tests/unit/test_onnx_import.py tests/test_codegen.py
-   tests/test_op_shape_matrix.py tests/test_zig_lowering.py -q
-   --override-ini="addopts="` → full `make test`.
+9. **Add the op to every committed fixture graph's `Op` enum.** `lower.zig`
+   switches on `node.op` with no `else`, so the five generated fixtures in
+   `src/shinro/runtime/tests/graphs/*_graph.zig` and the hand-authored
+   `src/shinro/runtime/tests/lower_fixture_graph.zig` each need the new variant
+   (alphabetical position, one line) — and the generated ones also carry an
+   empty table per attribute. Without this, `zig build test` fails with
+   `enum '…_graph.Op' has no member named '<op>'` in six places at once. The
+   fixture *vectors* do not move: no fixture graph has a node of the new op.
 
-10. **Restore generated churn** before reporting: tests overwrite the shared
+10. **Verify**: `make lint` → `zig build test --build-file src/shinro/runtime/build.zig`
+    → `python3 -m pytest tests/unit/test_onnx_import.py tests/test_codegen.py
+    tests/test_op_shape_matrix.py tests/test_zig_lowering.py -q
+    --override-ini="addopts="` → full `make test`.
+
+11. **Restore generated churn** before reporting: tests overwrite the shared
     `src/shinro/runtime/graph_data.zig` and often `runtime/codegen/emosqp/`.
     Re-run `make zig-gen`, and `git checkout --` unrelated drift
     (`graph_data_manifest.json`, `runtime/codegen/emosqp/`,
     `runtime/tests/emosqp_data.zig`).
 
-11. **Write the semantic lab note** in `lab-notes/daily/<date>.md`. Do **not**
+12. **Write the semantic lab note** in `lab-notes/daily/<date>.md`. Do **not**
     commit or push unprompted — the user reviews each step and approves the
     commit.
 
-12. **Report** the changed files plus the key node-count/parity numbers and
+13. **Report** the changed files plus the key node-count/parity numbers and
     the observed verification output.
 
 ## Pitfalls

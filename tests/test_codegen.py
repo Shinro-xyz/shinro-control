@@ -34,6 +34,7 @@ from shinro.codegen.trace_backend import TraceBackend
 from shinro.codegen.trace_node import NodeGraph, _collect_output_nodes
 from shinro.codegen.tracing import (
     Graph,
+    Node,
     ShapeMismatchError,
     Tracer,
     _broadcast_shape,
@@ -1236,3 +1237,92 @@ class TestPoolContract:
         # silently reinterpret a (1, L) operand as a flat one.
         assert out.ndim == 1
         np.testing.assert_allclose(out, [2.0, 3.0, 4.0, 5.0, 6.0])
+
+
+class TestAttentionContract:
+    """`attn`'s declarations are a contract, and the probe path is a code path.
+
+    Attention has no weight and no derived extent, so the declarations
+    (`heads`, `seq_len`) *are* the geometry: the operands are flat and their
+    length is ambiguous between a 16-token 2-head block and a 4-token 8-head one.
+    That makes two failure modes worth pinning — a declaration that silently
+    defaults, and a probe that trips the declared-output check — plus the rank and
+    `scale` semantics the lowering mirrors.
+    """
+
+    def test_traced_emit_survives_the_shape_probe(self):
+        """`TraceBackend.attn` must not trip the declared-output check.
+
+        The tracer asks the handler for a shape by running it on zeros with
+        ``node.shape == ()`` (``trace_backend._handler_shape``), and the ONNX
+        importer probes the same way. Comparing the declaration unconditionally
+        made every *traced* emit raise while the direct ``g.emit`` cells stayed
+        green — the shape probe is a code path a graph-building test never takes.
+        """
+        g = Graph()
+        traced = TraceBackend(g).attn(np.zeros(3), np.zeros(3), np.zeros(3), heads=1, seq_len=1)
+        assert traced.shape == (3,)
+        node = next(n for n in g.nodes if n.op == "attn")
+        assert (node.attrs["heads"], node.attrs["seq_len"]) == (1, 1)
+        assert node.attrs["scale"] < 0, "the traced node must carry the sentinel, not a substituted scale"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{}, {"heads": 1}, {"seq_len": 1}],
+        ids=["neither", "no-seq-len", "no-heads"],
+    )
+    def test_heads_and_seq_len_are_required(self, kwargs):
+        """No schema default: an omitted declaration refuses instead of meaning 1.
+
+        A defaulted `heads` is the dangerous case — the block still computes, just
+        a valid 1-head one, so nothing downstream can notice.
+        """
+        with pytest.raises(TypeError, match="required"):
+            TraceBackend(Graph()).attn(np.zeros(3), np.zeros(3), np.zeros(3), **kwargs)
+
+    def test_a_node_without_its_declarations_is_refused(self):
+        """The handler gate covers a hand-emitted node the tracer never saw."""
+        node = Node(op="attn", inputs=[0, 1, 2], shape=(3,), attrs={})
+        zeros = {i: np.zeros(3) for i in range(3)}
+        with pytest.raises(ValueError, match="must be >= 1"):
+            OP_HANDLERS["attn"](node, zeros, {})
+
+    def test_mixed_rank_operands_are_refused(self):
+        """q/k/v must agree on rank: a flat key tensor has no token axis to split on."""
+        g = Graph()
+        q = g.input("q", (3, 2))
+        k = g.input("k", (6,))  # flat, while q names its tokens
+        v = g.input("v", (3, 2))
+        g.output("y", g.emit("attn", [q, k, v], (3, 2), heads=1, seq_len=3))
+        with pytest.raises(ValueError, match="all be 1-D or all 2-D"):
+            interpret(g, {"q": np.ones((3, 2)), "k": np.ones(6), "v": np.ones((3, 2))})
+
+    def test_declared_output_rank_must_mirror_the_operands(self):
+        """A flat result over a 2-D block is a rank lie the manifest would bake in."""
+        g = Graph()
+        q, k, v = (g.input(n, (3, 2)) for n in ("q", "k", "v"))
+        g.output("y", g.emit("attn", [q, k, v], (6,), heads=1, seq_len=3))
+        feed = {"q": np.ones((3, 2)), "k": np.ones((3, 2)), "v": np.ones((3, 2))}
+        with pytest.raises(ValueError, match="is not the operand shape"):
+            interpret(g, feed)
+
+    def test_scale_zero_is_no_scaling_not_the_default(self):
+        """`scale=0` means uniform attention; `scale<0` selects `1/sqrt(head_dim)`.
+
+        The two readings were once the same branch, so both engines agreed on the
+        substitution and no oracle could see it. `scale=0` has an exact closed
+        form — the mean of the value rows, whatever q and k are — which is what
+        makes the distinction testable.
+        """
+        g = Graph()
+        q, k, v = (g.input(n, (2, 2)) for n in ("q", "k", "v"))
+        g.output("zero", g.emit("attn", [q, k, v], (2, 2), heads=1, seq_len=2, scale=0.0))
+        g.output("default", g.emit("attn", [q, k, v], (2, 2), heads=1, seq_len=2))
+        feed = {
+            "q": np.array([[3.0, 4.0], [5.0, 6.0]]),
+            "k": np.array([[7.0, -2.0], [0.5, 9.0]]),
+            "v": np.array([[10.0, 20.0], [30.0, 40.0]]),
+        }
+        out = interpret(g, feed)
+        np.testing.assert_allclose(out["zero"], np.tile([20.0, 30.0], (2, 1)))
+        assert not np.allclose(out["zero"], out["default"])

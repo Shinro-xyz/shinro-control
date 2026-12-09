@@ -167,7 +167,12 @@ codegen, the lowering, an estimator, or the measurement path.
    dispatch, de-inline inner element loops to runtime `for`. De-inlining bought
    5–11× smaller `.so`, 35–106× faster compile, 1.4–2.1× tick.
 4. **ONNX scope.** Single-input MLP / LSTM / GRU / RNN action policies only.
-   Attention and transformer graphs are rejected structurally.
+   Decoder/transformer graphs are rejected structurally: no causal mask, no
+   kv-cache, no autoregressive sampling. **Encoder** (bidirectional) attention
+   itself is expressible as a graph — `gemm(transB=True)` QKV projections feed the
+   fused `attn` op, which is one pure function of `q`/`k`/`v` over a fixed token
+   axis — but the importer does not yet map ONNX `Attention`/`MultiHeadAttention`
+   onto it, so an attention-bearing ONNX model is still refused by name.
 5. **Plug-in contract is the product.** Five ABCs + `register_*` + TOML, wired by
    the factory; experts never touch internals. `Plant.step(u)` is the expert's
    boundary (actuator-space or task-space, their choice).

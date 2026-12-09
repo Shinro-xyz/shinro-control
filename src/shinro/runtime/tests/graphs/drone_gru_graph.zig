@@ -9,6 +9,7 @@ pub const Op = enum {
     add,
     any,
     argmax,
+    attn,
     cholesky,
     clip,
     concat,
@@ -129,5 +130,8 @@ pub const clip_hi = [_]f64{};
 pub const elu_alpha = [_]f64{};
 pub const leaky_relu_alpha = [_]f64{};
 pub const layernorm_eps = [_]f64{};
+pub const attn_heads = [_]f64{};
+pub const attn_seq_len = [_]f64{};
+pub const attn_scale = [_]f64{};
 pub const output_offsets = [_]usize{0};
 pub const state_offsets = [_]usize{0};
