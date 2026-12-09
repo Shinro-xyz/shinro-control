@@ -1681,6 +1681,131 @@ class TestShapeGlue:
         # the shape algebra is gone; only the data path remains
         assert not {"shape", "gather", "unsqueeze", "concat"} & set(_op_names(cg))
 
+    def test_shape_reports_declared_dims_of_a_collapsed_image(self, tmp_path):
+        """``Shape`` over an image must report the ONNX dims, not the VM's 2-D ones.
+
+        A declared rank-4 ``(1, C, H, W)`` observation is folded to ``(C, H*W)``
+        inside the VM, so reading the bound shape back reported ``[C, H*W]`` where
+        ONNX declares ``[1, C, H, W]``. MobileNetV2's classifier tail is exactly
+        this idiom — ``Shape -> Gather(0) -> Unsqueeze -> Concat([-1]) -> Reshape``
+        — and it produced a ``[C, -1]`` target that killed the final ``Gemm``.
+        The assertion is on values, since the whole subtree runs before that Gemm.
+        """
+        from onnx import helper
+
+        # obs (1, 2, 3, 4): channel 0 = 1..12 (mean 6.5), channel 1 = 13..24 (18.5).
+        path = _save(
+            [
+                helper.make_node("GlobalAveragePool", ["obs"], ["gap"]),
+                helper.make_node("Shape", ["obs"], ["s"]),
+                helper.make_node("Gather", ["s", "idx0"], ["d"], axis=0),
+                helper.make_node("Unsqueeze", ["d", "ax0"], ["d1"]),
+                helper.make_node("Concat", ["d1", "neg1"], ["target"], axis=0),
+                helper.make_node("Reshape", ["gap", "target"], ["flat"]),
+                helper.make_node("Gemm", ["flat", "w", "b"], ["y"], transB=1),
+            ],
+            [_vi("obs", [1, 2, 3, 4])],
+            [_vi("y", [1, 2])],
+            [
+                _init("w", np.eye(2, dtype=np.float32)),
+                _init("b", np.array([0.5, -0.5], dtype=np.float32)),
+                _int_init("idx0", 0),
+                _int_init("ax0", [0]),
+                _int_init("neg1", [-1]),
+            ],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        np.testing.assert_allclose(_run(cg, np.arange(1.0, 25.0)).ravel(), [7.0, 18.0], atol=1e-6)
+
+    def test_shape_honors_the_opset15_start_end_window(self, tmp_path):
+        """``Shape(start, end)`` is a window, not the whole vector.
+
+        The op was folded as the full dim vector regardless of ``start``/``end``,
+        so ``Shape(obs, start=1, end=2)`` over a declared ``(1, 2, 6)`` yielded
+        ``[1, 2, 6]``: a ``Reshape`` target with the wrong rank, refused later at
+        an unrelated op. ``[2, -1]`` here is only reachable if the window is read.
+        """
+        from onnx import helper
+
+        # obs (1, 2, 3, 3): channel 0 = 1..9 (mean 5), channel 1 = 10..18 (14).
+        path = _save(
+            [
+                helper.make_node("GlobalAveragePool", ["obs"], ["gap"]),
+                helper.make_node("Shape", ["obs"], ["s"], start=1, end=2),
+                # [-1, 2]: the window dim trails, so the target is a row vector
+                helper.make_node("Concat", ["neg1", "s"], ["target"], axis=0),
+                helper.make_node("Reshape", ["gap", "target"], ["flat"]),
+                helper.make_node("Gemm", ["flat", "w", "b"], ["y"], transB=1),
+            ],
+            [_vi("obs", [1, 2, 3, 3])],
+            [_vi("y", [1, 2])],
+            [
+                _init("w", np.eye(2, dtype=np.float32)),
+                _init("b", np.array([0.5, -0.5], dtype=np.float32)),
+                _int_init("ax0", [0]),
+                _int_init("neg1", [-1]),
+            ],
+            tmp_path,
+            opset=15,  # start/end exist from opset 15 on
+        )
+        cg = import_onnx_policy(path)
+        np.testing.assert_allclose(
+            _run(cg, np.arange(1.0, 19.0)).ravel(), [5.5, 13.5], atol=1e-6
+        )
+
+    @pytest.mark.parametrize(
+        "start,end,expected",
+        [
+            (None, None, (1, 2, 3, 4)),
+            (1, None, (2, 3, 4)),
+            (None, 2, (1, 2)),
+            (-2, None, (3, 4)),
+            (None, -1, (1, 2, 3)),
+            (3, 1, ()),
+        ],
+    )
+    def test_shape_window_clamps_like_onnx(self, start, end, expected):
+        """The window follows ONNX's own clamping, so a negative index is not a slice bug."""
+        from shinro.codegen.onnx_import import _shape_window
+
+        assert _shape_window((1, 2, 3, 4), 4, start, end) == expected
+
+    def test_a_window_over_a_collapsed_batch_axis_refuses(self):
+        """No window is computable when the fold dropped the axis it would name.
+
+        At a declared rank <= 2 the fold reports the VM-bound shape, so a declared
+        ``(1, 6)`` arrives as ``(6,)``: ``Shape(start=1)`` means ``[6]`` to ONNX
+        but the vector has no axis 1. Slicing it anyway yields an empty const and
+        the failure lands on a downstream ``Reshape``.
+        """
+        from shinro.codegen.onnx_import import _shape_window
+
+        assert _shape_window((6,), 2, None, None) == (6,)
+        with pytest.raises(NotImplementedError, match="declared rank-2"):
+            _shape_window((6,), 2, 1, None)
+
+    def test_a_disagreeing_declaration_refuses(self):
+        """A declaration whose element count contradicts the bound value is refused.
+
+        Folding the squeezed bound dims there would re-create exactly the
+        ``[C, -1]`` target ``_shape_dims`` exists to remove, and the failure would
+        surface later as an unrelated ``Reshape``/``Gemm`` shape error.
+        """
+        from types import SimpleNamespace
+        from typing import Any
+
+        from shinro.codegen.onnx_import import _OnnxImporter
+
+        # A stand-in for the importer: _shape_dims reads exactly these three members.
+        fake: Any = SimpleNamespace(
+            value_of=lambda _id: np.zeros(12),
+            tensor=lambda name: name,
+            declared_shapes={"obs": (1, 2, 7)},  # 14 values, not 12
+        )
+        with pytest.raises(NotImplementedError, match="hold 14 values but the tensor"):
+            _OnnxImporter._shape_dims(fake, "obs")
+
     def test_last_step_idiom_collapses(self, tmp_path):
         """The real drone chain over the sequence output Y collapses away.
 
@@ -2320,6 +2445,50 @@ class TestConv:
         )
         with pytest.raises(NotImplementedError, match="auto_pad"):
             import_onnx_policy(path)
+
+    def test_auto_pad_notset_is_accepted_however_it_is_spelled(self, tmp_path):
+        """An explicit ``auto_pad="NOTSET"`` must read as absent.
+
+        ONNX stores a STRING attribute as bytes, so the default spelled out in
+        the model arrived as ``b"NOTSET"``: unequal to ``"NOTSET"``, and a plain
+        convolution was refused as if it had asked for ``SAME_*``. Both call
+        sites (Conv and the pool ops) are exercised here, since each read the
+        attribute its own way.
+        """
+        from onnx import helper
+
+        w = np.array([[[[1.0, 1.0, 1.0]]]], dtype=np.float32)
+        path = _save(
+            [helper.make_node("Conv", ["state", "w"], ["y"], auto_pad="NOTSET")],
+            [_vi("state", [None, 6])],
+            [_vi("y", [None, 1, 1, 6])],
+            [_init("w", w)],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        assert "conv" in _op_names(cg)
+        # unit taps, no padding: each window sums its own three samples
+        np.testing.assert_allclose(
+            _run(cg, np.arange(1.0, 7.0)).ravel(), [6.0, 9.0, 12.0, 15.0], atol=1e-12
+        )
+
+        pool = _save(
+            [
+                helper.make_node(
+                    "MaxPool", ["state"], ["y"], kernel_shape=[2], auto_pad="NOTSET"
+                )
+            ],
+            [_vi("state", [1, 1, 4])],
+            [_vi("y", [None, 1, 3])],
+            [],
+            tmp_path,
+        )
+        cg = import_onnx_policy(pool, n_x=4)
+        assert "pool" in _op_names(cg)
+        # default stride 1: windows [1,3] [3,2] [2,4] -> 3, 3, 4
+        np.testing.assert_allclose(
+            _run(cg, np.array([1.0, 3.0, 2.0, 4.0])).ravel(), [3.0, 3.0, 4.0]
+        )
 
 
 class TestPool:
