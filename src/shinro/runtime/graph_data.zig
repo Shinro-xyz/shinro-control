@@ -4,14 +4,14 @@ const std = @import("std");
 
 pub const Op = enum {
     cst, cst_f32, abs, add, any, argmax,
-    cholesky, clip, concat, conv, copy, cos,
-    div, elu, exp, gather, gelu, gemm,
-    gru, inp, inv, layernorm, leaky_relu, log,
-    lstm, lt, matmul, min, mod, mul,
-    ne, neg, one_hot, out, pool, pow,
-    relu, reshape, rnn, sigmoid, sign, sin,
-    slice, softmax, solve_qp, sqrt, stack, sub,
-    tanh, transpose, where_op,
+    attn, cholesky, clip, concat, conv, copy,
+    cos, div, elu, exp, gather, gelu,
+    gemm, gru, inp, inv, layernorm, leaky_relu,
+    log, lstm, lt, matmul, min, mod,
+    mul, ne, neg, one_hot, out, pool,
+    pow, relu, reshape, rnn, sigmoid, sign,
+    sin, slice, softmax, solve_qp, sqrt, stack,
+    sub, tanh, transpose, where_op,
 };
 
 pub const Node = struct {
@@ -73,8 +73,9 @@ pub const nodes = [_]Node{
     .{ .op = .out, .inputs = &.{34}, .rows = 3, .cols = 1, .aux = 3, .vec = true },
 };
 
-const _consts: [432]u8 align(@alignOf(f64)) = @embedFile("graph_data_consts.bin").*;
-pub const const_blob: []const f64 = std.mem.bytesAsSlice(f64, &_consts);
+const _consts_bytes = @embedFile("graph_data_consts.bin");
+const _consts: *align(@alignOf(f64)) const [54]f64 = @alignCast(@ptrCast(_consts_bytes));
+pub const const_blob: []const f64 = _consts;
 pub const const_blob_f32 = [_]f32{};
 pub const gemm_alpha = [_]f64{};
 pub const gemm_beta = [_]f64{};
@@ -104,6 +105,9 @@ pub const clip_hi = [_]f64{0x1.0000000000000p-1, 0x1.0000000000000p-1, 0x1.00000
 pub const elu_alpha = [_]f64{};
 pub const leaky_relu_alpha = [_]f64{};
 pub const layernorm_eps = [_]f64{};
+pub const attn_heads = [_]f64{};
+pub const attn_seq_len = [_]f64{};
+pub const attn_scale = [_]f64{};
 pub const output_offsets = [_]usize{0};
 pub const state_offsets = [_]usize{0, 3, 12};
 

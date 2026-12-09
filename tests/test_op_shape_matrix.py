@@ -175,6 +175,28 @@ def _linalg_graph(g: Graph):
         "pool", [cv2d], (2, 1), kernel_h=3, kernel_w=4, spatial_h=3, spatial_w=4, average=True
     )
 
+    # attn: the fused bidirectional (encoder) attention block. Operands are
+    # token-major (seq_len, heads*head_dim) — the layout a gemm(transB=true)
+    # projection produces — so these cells cover the token axis, the head split
+    # (four one-feature heads, and a 64-wide head that takes the SIMD dot path),
+    # heads crossed with tokens, the single-token identity, and an explicit scale
+    # so a cell does not exercise only the baked default. Ports are named by rank —
+    # `at_<n>` is a flat n-element port, `at_<r>x<c>` is 2-D — so a cell's declared
+    # shape is readable off the port name.
+    at_3 = [g.input(f"at_3_{n}", (3,)) for n in ("q", "k", "v")]
+    at_4 = [g.input(f"at_4_{n}", (4,)) for n in ("q", "k", "v")]
+    at_8 = [g.input(f"at_8_{n}", (8,)) for n in ("q", "k", "v")]
+    at_3x2 = [g.input(f"at_3x2_{n}", (3, 2)) for n in ("q", "k", "v")]
+    at_3x4 = [g.input(f"at_3x4_{n}", (3, 4)) for n in ("q", "k", "v")]
+    at_2x64 = [g.input(f"at_2x64_{n}", (2, 64)) for n in ("q", "k", "v")]
+    outs["attn_one_token"] = g.emit("attn", at_3, (3,), heads=1, seq_len=1)
+    outs["attn_two_heads"] = g.emit("attn", at_4, (4,), heads=2, seq_len=1)
+    outs["attn_two_heads_scaled"] = g.emit("attn", at_4, (4,), heads=2, seq_len=1, scale=0.5)
+    outs["attn_four_heads"] = g.emit("attn", at_8, (8,), heads=4, seq_len=2)
+    outs["attn_three_tokens"] = g.emit("attn", at_3x2, (3, 2), heads=1, seq_len=3)
+    outs["attn_heads_x_tokens"] = g.emit("attn", at_3x4, (3, 4), heads=2, seq_len=3)
+    outs["attn_wide_head"] = g.emit("attn", at_2x64, (2, 64), heads=1, seq_len=2)
+
     specs = {
         "a22": ((2, 2), "free"),
         "b22": ((2, 2), "free"),
@@ -200,6 +222,24 @@ def _linalg_graph(g: Graph):
         "cv26": ((2, 6), "free"),
         "cv16": ((1, 6), "free"),
         "cv2d": ((2, 12), "free"),
+        "at_3_q": ((3,), "free"),
+        "at_3_k": ((3,), "free"),
+        "at_3_v": ((3,), "free"),
+        "at_4_q": ((4,), "free"),
+        "at_4_k": ((4,), "free"),
+        "at_4_v": ((4,), "free"),
+        "at_8_q": ((8,), "free"),
+        "at_8_k": ((8,), "free"),
+        "at_8_v": ((8,), "free"),
+        "at_3x2_q": ((3, 2), "free"),
+        "at_3x2_k": ((3, 2), "free"),
+        "at_3x2_v": ((3, 2), "free"),
+        "at_3x4_q": ((3, 4), "free"),
+        "at_3x4_k": ((3, 4), "free"),
+        "at_3x4_v": ((3, 4), "free"),
+        "at_2x64_q": ((2, 64), "free"),
+        "at_2x64_k": ((2, 64), "free"),
+        "at_2x64_v": ((2, 64), "free"),
     }
     return outs, specs
 

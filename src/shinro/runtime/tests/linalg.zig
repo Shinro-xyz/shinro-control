@@ -589,3 +589,118 @@ test "gather_index on a length-1 axis is total" {
     try std.testing.expectEqual([_]f64{7}, la.gather_index(1, 1, &x, &[_]f64{-1}));
     try std.testing.expectEqual([_]f64{7}, la.gather_index(1, 1, &x, &[_]f64{5}));
 }
+
+// ─── attention (bidirectional encoder block) ─────────────────────────────
+//
+// The paths a graph can actually reach: the single-token case (a softmax over
+// one score is 1, so the output must be `v` exactly), head-block isolation (a
+// token-major stride bug makes head 1 read head 0's columns), the exact-uniform
+// case (zero keys -> 0.5/0.5, so the output is the mean of `v` with no rounding
+// at all), both dot widths (scalar below SIMD_MIN_K, vector lanes above it), and
+// the scale sentinel/saturation. Attention is exact wherever the reference
+// arithmetic is, so `expectEqual` is used deliberately rather than a tolerance.
+
+test "attention: one token attends to itself, so the output is v exactly" {
+    const q = [_]f64{ 1, 2, 3 };
+    const k = [_]f64{ 4, 5, 6 };
+    const v = [_]f64{ 7, 8, 9 };
+    var out: [3]f64 = undefined;
+    la.attention(1, 1, 3, -1.0, &q, &k, &v, &out);
+    try std.testing.expectEqual([_]f64{ 7, 8, 9 }, out);
+}
+
+test "attention: heads read their own column blocks (token-major stride)" {
+    // One token, two heads of width 2. Head 0 sees q=[1,0] k=[1,0], head 1 sees
+    // q=[5,5] k=[1,-1]; each is a single score, so each output half is its own v
+    // block. A stride bug would make head 1 read head 0's columns instead.
+    const q = [_]f64{ 1, 0, 5, 5 };
+    const k = [_]f64{ 1, 0, 1, -1 };
+    const v = [_]f64{ 10, 20, 30, 40 };
+    var out: [4]f64 = undefined;
+    la.attention(2, 1, 2, -1.0, &q, &k, &v, &out);
+    try std.testing.expectEqual([_]f64{ 10, 20, 30, 40 }, out);
+}
+
+test "attention: zero keys give the exact mean of v" {
+    // Both score rows are 0, so the softmax is exactly 0.5/0.5 and each output
+    // element is the mean of the two value rows — exact in f64, which pins the
+    // token axis and the query order rather than a tolerance.
+    const q = [_]f64{ 3, 4, 5, 6 };
+    const k = [_]f64{ 0, 0, 0, 0 };
+    const v = [_]f64{ 10, 20, 30, 40 };
+    var out: [4]f64 = undefined;
+    la.attention(1, 2, 2, -1.0, &q, &k, &v, &out); // scale < 0 -> 1/sqrt(2)
+    try std.testing.expectEqual([_]f64{ 20, 30, 20, 30 }, out);
+}
+
+test "attention: scale 0 is no scaling, not the default" {
+    // A zero scale makes every score 0 whatever q and k are, so the weights are
+    // uniform and the output is the mean of v — the literal reading of `scale`,
+    // distinct from the negative sentinel. This is the cell that would silently
+    // absorb a `<= 0` sentinel bug, so it uses non-zero keys and a non-zero q.
+    const q = [_]f64{ 3, 4, 5, 6 };
+    const k = [_]f64{ 7, -2, 0.5, 9 };
+    const v = [_]f64{ 10, 20, 30, 40 };
+    var out: [4]f64 = undefined;
+    la.attention(1, 2, 2, 0.0, &q, &k, &v, &out);
+    try std.testing.expectEqual([_]f64{ 20, 30, 20, 30 }, out);
+}
+
+test "attention: two heads over two tokens stay independent" {
+    // w = heads*head_dim = 2, so this is the stride/head interaction in one cell:
+    // head 0 averages its column block, head 1 its own, on every token.
+    const q = [_]f64{ 1, 2, 3, 4 }; // tokens [1|2], [3|4]
+    const k = [_]f64{ 0, 0, 0, 0 };
+    const v = [_]f64{ 10, 30, 20, 40 }; // tokens [10|30], [20|40]
+    var out: [4]f64 = undefined;
+    la.attention(2, 2, 1, -1.0, &q, &k, &v, &out);
+    try std.testing.expectEqual([_]f64{ 15, 35, 15, 35 }, out);
+}
+
+test "attention: scalar and SIMD dot widths agree on the exact case" {
+    // head_dim 3 is below SIMD_MIN_K (the scalar loop), 64 is above it (vector
+    // lanes plus a scalar tail). Zero keys keep both exact, so the two widths must
+    // agree bit-for-bit with the mean of v — a lane/tail bug shows up as a
+    // non-mean element rather than a small drift.
+    inline for (.{ 3, 64 }) |d| {
+        var q: [2 * d]f64 = undefined;
+        var k: [2 * d]f64 = undefined;
+        var v: [2 * d]f64 = undefined;
+        var want: [2 * d]f64 = undefined;
+        for (0..d) |j| {
+            const a: f64 = @floatFromInt(j + 1);
+            const b: f64 = @floatFromInt(2 * (j + 1));
+            q[j] = a;
+            q[d + j] = b;
+            v[j] = a;
+            v[d + j] = b;
+            const mean = (a + b) / 2.0;
+            want[j] = mean;
+            want[d + j] = mean;
+        }
+        @memset(&k, 0.0);
+        var out: [2 * d]f64 = undefined;
+        la.attention(1, 2, d, -1.0, &q, &k, &v, &out);
+        try std.testing.expectEqual(want, out);
+    }
+}
+
+test "attention: the scale sentinel and a sharp scale land where they should" {
+    // d = 1 keeps 1/sqrt(d) == 1.0 exact, so the negative sentinel and an explicit
+    // 1.0 must agree bit-for-bit.
+    const q = [_]f64{ 1, 2 };
+    const k = [_]f64{ 1, 0 };
+    const v = [_]f64{ 10, 20 };
+    var sentinel: [2]f64 = undefined;
+    var explicit: [2]f64 = undefined;
+    la.attention(1, 2, 1, -1.0, &q, &k, &v, &sentinel);
+    la.attention(1, 2, 1, 1.0, &q, &k, &v, &explicit);
+    try std.testing.expectEqual(explicit, sentinel);
+
+    // A very sharp scale saturates each row onto its arg-max key: token 0 scores
+    // [1, 0] and token 1 scores [2, 0], so both rows pick key 0 (v = 10).
+    var sharp: [2]f64 = undefined;
+    la.attention(1, 2, 1, 1.0e6, &q, &k, &v, &sharp);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), sharp[0], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), sharp[1], 1e-9);
+}

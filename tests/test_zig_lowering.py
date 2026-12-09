@@ -357,6 +357,62 @@ def _build_pool_graph():
     )
 
 
+def _build_attn_graph():
+    """Every shape path the fused ``attn`` kernel distinguishes.
+
+    One named output per cell so the ``.so`` and ``interpret()`` can be compared
+    cell by cell: the single-token case (a softmax over one score is 1, so the
+    output must be ``v``), two heads on one token (head-block isolation), the
+    three-token axis, heads crossed with tokens (the token-major stride, where a
+    stride bug mixes heads), narrow one-feature heads, a 64-wide head (the SIMD
+    ``dot`` path rather than the scalar one), and an explicit ``scale`` so the
+    baked table is exercised against the default.
+
+    The analytic values behind these layouts (exact means, exact identities) are
+    pinned in ``src/shinro/runtime/tests/linalg.zig``; this graph is the wiring
+    witness — the arm, the baked attrs and the output slot — against the
+    interpreter's independent numpy reshape.
+
+    Both ranks appear: the single-token cells are flat 1-D ports (what a gemm of a
+    ``vec`` activation produces, so ``seq_len`` is the declared split), while the
+    multi-token cells keep the token axis explicit as 2-D.
+    """
+    g = Graph()
+    outs = {}
+
+    one = [g.input(f"at_{n}_one", (3,)) for n in ("q", "k", "v")]
+    h2 = [g.input(f"at_{n}_h2", (4,)) for n in ("q", "k", "v")]
+    l3 = [g.input(f"at_{n}_l3", (3, 2)) for n in ("q", "k", "v")]
+    h2l3 = [g.input(f"at_{n}_h2l3", (3, 4)) for n in ("q", "k", "v")]
+    h4 = [g.input(f"at_{n}_h4", (2, 4)) for n in ("q", "k", "v")]
+    d64 = [g.input(f"at_{n}_d64", (2, 64)) for n in ("q", "k", "v")]
+
+    # seq_len = 1 -> P is [1.0], so the cell must return v verbatim.
+    outs["one_token"] = g.emit("attn", one, (3,), heads=1, seq_len=1)
+    # one token, two heads of width 2: each head's block is its own softmax row.
+    outs["two_heads"] = g.emit("attn", h2, (4,), heads=2, seq_len=1)
+    # the same operands with an explicit scale: proves `scale` is baked per node.
+    outs["two_heads_scaled"] = g.emit("attn", h2, (4,), heads=2, seq_len=1, scale=0.5)
+    # the key axis: three scores per query row, one head.
+    outs["three_tokens"] = g.emit("attn", l3, (3, 2), heads=1, seq_len=3)
+    # heads crossed with tokens: token stride 4, head blocks of 2.
+    outs["heads_x_tokens"] = g.emit("attn", h2l3, (3, 4), heads=2, seq_len=3)
+    # four one-feature heads: the narrowest head a graph can declare.
+    outs["narrow_heads"] = g.emit("attn", h4, (2, 4), heads=4, seq_len=2)
+    # a 64-wide head is above SIMD_MIN_K, so `dot` takes the vector-lane path.
+    outs["wide_head_simd"] = g.emit("attn", d64, (2, 64), heads=1, seq_len=2)
+
+    for name, src in outs.items():
+        g.output(name, src)
+    return ComposedGraph(
+        graph=g,
+        inputs=[f"at_{n}_{tag}" for tag in ("one", "h2", "l3", "h2l3", "h4", "d64") for n in ("q", "k", "v")],
+        outputs=list(outs),
+        state_inputs=[],
+        state_outputs=[],
+    )
+
+
 def _build_pid_composed_graph():
     """KF + PID (with output_limits) composed graph.
 
@@ -669,6 +725,13 @@ def pool_so(tmp_path_factory):
     """Build a dedicated .so for the pool cell graph (its own graph_data.zig)."""
     d = tmp_path_factory.mktemp("zig-build-pool")
     return _build_so(_build_pool_graph(), d, graph_path=d / "graph_data.zig")
+
+
+@pytest.fixture(scope="module")
+def attn_so(tmp_path_factory):
+    """Build a dedicated .so for the attention cell graph (its own graph_data.zig)."""
+    d = tmp_path_factory.mktemp("zig-build-attn")
+    return _build_so(_build_attn_graph(), d, graph_path=d / "graph_data.zig")
 
 
 @pytest.fixture(scope="session")
@@ -1482,9 +1545,9 @@ class TestLoweredOpsOracle:
 def _assert_cells_match(lib, cg, rng, make_feed, label):
     """Step the lowered .so once and compare every output cell to interpret().
 
-    Shared by the conv and pool oracles — the packing, the offset walk and the
-    tolerance are one place to edit, so a third kernel oracle inherits them
-    instead of copying a third variant of this loop.
+    Shared by the conv, pool and attention oracles — the packing, the offset walk
+    and the tolerance are one place to edit, so the next kernel oracle inherits
+    them instead of copying another variant of this loop.
     """
     n_out, n_state = output_split(cg)
     assert n_state == 0
@@ -1561,6 +1624,46 @@ class TestPoolOracle:
 
         for _ in range(10):
             _assert_cells_match(lib, cg, rng, feed, "pool")
+
+
+class TestAttentionOracle:
+    """The fused encoder attention kernel matches the numpy interpreter.
+
+    Agreement is ~1e-13 rather than bit-exact: the kernel reduces each query row
+    through the SIMD ``dot`` (lane-partial sums, one horizontal reduce at the end)
+    while the handler contracts with a single ``einsum``, so only the summation
+    order differs.
+
+    What this suite proves is the *wiring*: the arm hands the kernel the right
+    three slots in the right order, the baked ``heads``/``seq_len``/``scale``
+    tables reach it, and the output slot is filled at the declared shape. The
+    analytic values behind those layouts (a single token must return ``v``
+    verbatim, zero keys must return the exact mean of ``v``, scalar and SIMD head
+    widths must agree bit-for-bit) are pinned in
+    ``src/shinro/runtime/tests/linalg.zig``, where no ctypes boundary can hide a
+    layout mistake.
+    """
+
+    def test_attention_matches_interpreter(self, attn_so):
+        lib, cg = attn_so
+        rng = np.random.default_rng(13)
+
+        def feed(rng):
+            return {
+                f"at_{n}_{tag}": rng.normal(0.0, 1.0, shape)
+                for tag, shape in (
+                    ("one", (3,)),
+                    ("h2", (4,)),
+                    ("l3", (3, 2)),
+                    ("h2l3", (3, 4)),
+                    ("h4", (2, 4)),
+                    ("d64", (2, 64)),
+                )
+                for n in ("q", "k", "v")
+            }
+
+        for _ in range(10):
+            _assert_cells_match(lib, cg, rng, feed, "attn")
 
 
 class TestSmcOracle:
