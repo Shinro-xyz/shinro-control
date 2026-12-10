@@ -138,6 +138,10 @@ _NOISE_OPS = frozenset({"RandomNormalLike", "RandomNormal"})
 #: Shape/metadata ops. The VM is an f64 arithmetic machine with a flat 1-D/2-D
 #: layout, so ONNX's integer-tensor shape algebra has no runtime representation;
 #: these are folded to a constant or rewritten as a reshape at import time.
+#: Port-contract keys, and the modes that select one.
+_PORTS_KEYS = frozenset({"mode", "outputs"})
+_PORT_MODES = frozenset({"policy", "graph"})
+
 _SHAPE_GLUE_OPS = frozenset({"Shape", "ConstantOfShape", "Squeeze", "Unsqueeze", "Cast", "Gather", "Concat", "Slice"})
 #: ONNX TensorProto element types → numpy dtypes (for the metadata `Cast`).
 _ONNX_DTYPES = {
@@ -302,6 +306,7 @@ class _OnnxImporter:
         obs_cfg: dict | None = None,
         action_cfg: dict | None = None,
         output_name: str | None = None,
+        ports_cfg: dict | None = None,
     ) -> None:
         """Store the import request; parsing and emission happen in :meth:`build`.
 
@@ -316,12 +321,17 @@ class _OnnxImporter:
                 top-level TOML fields.
             output_name: ONNX tensor to import as the action. Defaults to the
                 model's first declared output.
+            ports_cfg: Port-contract config (``mode``, ``outputs``); see
+                :func:`import_onnx_policy`.
         """
         self.model_path = model_path
         self.requested_n_x = n_x
         self.obs_cfg = dict(obs_cfg or {})
         self.action_cfg = dict(action_cfg or {})
         self.output_name = output_name
+        self.ports_cfg = dict(ports_cfg or {})
+        #: Whether the ONNX graph *is* the port contract (no policy seam).
+        self.graph_mode = False
 
         self.g = Graph()
         self.values: dict[int, np.ndarray] = {}
@@ -406,6 +416,7 @@ class _OnnxImporter:
                 inconsistent action config.
             NotImplementedError: On an unsupported ONNX op or attribute.
         """
+        self._resolve_ports_cfg()
         self._resolve_action_cfg()
         onnx, numpy_helper = _onnx_modules()
         model = onnx.load(self.model_path)
@@ -446,7 +457,23 @@ class _OnnxImporter:
         # recurrent_in); the reachability walk stops at the cells' initial-state
         # slots, so those tensors never look like extra policy inputs.
         real_inputs = [i.name for i in graph_proto.input if i.name not in self.initializers]
-        needed = _needed_node_indices(nodes, resolved_output, self.initializers, set(real_inputs))
+        graph_outputs: list[str] = []
+        if self.graph_mode:
+            graph_outputs = self._resolve_graph_outputs(graph_proto)
+            needed: set[int] = set()
+            for name in graph_outputs:
+                needed |= _needed_node_indices(nodes, name, self.initializers, set(real_inputs))
+        else:
+            needed = _needed_node_indices(nodes, resolved_output, self.initializers, set(real_inputs))
+        # A chain that has to be replaced wholesale — torch's packed-QKV split, the
+        # head-major operands of a fused Attention — is planned here: its middle
+        # node refuses on its own, so waiting for the node that ends it would never
+        # be reached. The passes rewrite the ONNX graph, not the policy seam, so
+        # both modes need them.
+        self._plan_packed_qkv(nodes, needed)
+        self._plan_attn_operand_aliases(nodes, needed)
+        if self.graph_mode:
+            return self._build_graph(nodes, real_inputs, graph_outputs, needed)
         # Only the traversed upstream inputs count as "consumed": a recurrent
         # cell's initial-state slots are intercepted, so the tensors feeding
         # them must not be mistaken for observation inputs, and Y_h/Y_c are only
@@ -454,11 +481,6 @@ class _OnnxImporter:
         self.consumed = {t for idx in needed for t in _upstream_inputs(nodes[idx]) if t}
 
         input_name, state_keys, n_x = self._resolve_ports(graph_proto, real_inputs)
-        # A chain that has to be replaced wholesale — torch's packed-QKV split —
-        # is planned here: its middle node refuses on its own, so waiting for the
-        # Gather that ends it would never be reached.
-        self._plan_packed_qkv(nodes, needed)
-        self._plan_attn_operand_aliases(nodes, needed)
 
         self.inputs = {STATE_PORT: np.ones(n_x, dtype=np.float64)}
         state_id = self.emit("input", [], name=STATE_PORT)
@@ -471,16 +493,7 @@ class _OnnxImporter:
             # that knows it is a (C, H, W) image and not an arbitrary vector.
             self.spatial[self.tensors[input_name]] = self.obs_spatial
 
-        for idx in sorted(needed):
-            pending = self._pending_qkv.pop(idx, None)
-            if pending is not None:
-                self._emit_qkv_parts(*pending)
-            for alias, source in self._pending_alias.pop(idx, []):
-                self.bind(alias, self.tensor(source))
-            if idx in self._skip:
-                continue
-            node = nodes[idx]
-            self.emit_node(node, _onnx_attrs(node), idx)
+        self._emit_all(nodes, needed)
 
         if resolved_output not in self.tensors:
             raise ValueError(f"ONNX output {resolved_output!r} was not produced by any reachable node")
@@ -501,6 +514,146 @@ class _OnnxImporter:
             state_inputs=list(self.state_port_names),
             state_outputs=list(self.state_output_names),
         )
+
+    def _resolve_ports_cfg(self) -> None:
+        """Validate the port contract and select the mode.
+
+        Only ``mode = "graph"`` changes the shape of the contract; everything
+        else is the policy seam, which is byte-identical to before. The graph
+        mode's two refusals are deliberate: an observation encoder or an action
+        space in front of a graph that *is* its own interface would be silently
+        dropped, and a lowerer that quietly ignores config is exactly what the
+        no-silent-fallback rule forbids.
+
+        Raises:
+            ValueError: On an unknown mode or key, an ``outputs`` selection that
+                is not a list of strings, or policy-only config in graph mode.
+        """
+        unknown = set(self.ports_cfg) - _PORTS_KEYS
+        if unknown:
+            raise ValueError(f"ports has unknown key(s): {sorted(unknown)} — valid keys: {sorted(_PORTS_KEYS)}")
+        mode = self.ports_cfg.get("mode", "policy")
+        if mode not in _PORT_MODES:
+            raise ValueError(f"ports.mode must be one of {sorted(_PORT_MODES)}, got {mode!r}")
+        self.graph_mode = mode == "graph"
+        outputs = self.ports_cfg.get("outputs")
+        if outputs is not None:
+            if isinstance(outputs, str) or not all(isinstance(name, str) for name in outputs):
+                raise ValueError("ports.outputs must be a list of ONNX output tensor names")
+            if not self.graph_mode:
+                raise ValueError(
+                    "ports.outputs selects the exposed outputs, which only the graph mode has; "
+                    "a policy exposes one action port"
+                )
+        if self.graph_mode:
+            if self.output_name is not None:
+                raise ValueError(
+                    "output_name selects the one tensor imported as the action; ports.mode='graph' selects "
+                    "what to expose with ports.outputs"
+                )
+            if self.obs_cfg:
+                raise NotImplementedError(
+                    "the observation encoder has no meaning in ports.mode='graph': the graph's own inputs are "
+                    "the ports, so there is nothing to select or normalize in front of them"
+                )
+            if self.action_cfg:
+                raise NotImplementedError(
+                    "the action space has no meaning in ports.mode='graph': the graph's own outputs are the ports, "
+                    "so there is no action to scale, clip or sample"
+                )
+
+    def _resolve_graph_outputs(self, graph_proto: Any) -> list[str]:
+        """Return the output tensor names the graph mode exposes, in order.
+
+        Raises:
+            ValueError: If ``ports.outputs`` names a tensor the model does not
+                declare.
+        """
+        outputs = self.ports_cfg.get("outputs") or [out.name for out in graph_proto.output]
+        declared = {out.name for out in graph_proto.output}
+        missing = [name for name in outputs if name not in declared]
+        if missing:
+            raise ValueError(
+                f"ports.outputs names {missing}, which the model does not declare; it declares {sorted(declared)}"
+            )
+        return list(outputs)
+
+    def _build_graph(
+        self, nodes: list[Any], real_inputs: list[str], outputs: list[str], needed: set[int]
+    ) -> ComposedGraph:
+        """Import the ONNX graph as the port contract itself.
+
+        Every non-initializer graph input becomes an input port named after its
+        ONNX tensor, and every declared output (or the ``ports.outputs`` subset)
+        an output port of the same name. Ports are flat f64 vectors: a rank-2
+        value is flattened row-major, which is the order the host has to know
+        anyway, and a rank-3+ value refuses because the VM cannot hold it.
+
+        This is the seam for a module that is not a policy — a transformer block,
+        a world model, an encoder/decoder pair — where inventing a ``state`` and
+        a ``u`` would be fiction. The policy seam keeps its exact old behaviour.
+        """
+        ports: list[str] = []
+        for name in real_inputs:
+            size = self._port_size(name)
+            self.inputs[name] = np.ones(size, dtype=np.float64)
+            ports.append(name)
+            self.bind(name, self.emit("input", [], name=name))
+
+        self._emit_all(nodes, needed)
+
+        for name in outputs:
+            if name not in self.tensors:
+                raise ValueError(f"ONNX output {name!r} was not produced by any reachable node")
+            self.emit("output", [self._flatten_port(self.tensors[name], name)], name=name)
+        return ComposedGraph(graph=self.g, inputs=ports, outputs=list(outputs), state_inputs=[], state_outputs=[])
+
+    def _port_size(self, name: str) -> int:
+        """Return the element count a graph input port must carry.
+
+        Raises:
+            ValueError: If the model does not declare the input's shape, or
+                declares it with a symbolic dimension.
+        """
+        declared = self.declared_shapes.get(name)
+        if not declared or any(d is None for d in declared):
+            raise ValueError(
+                f"graph input {name!r} declares no concrete shape ({declared}); a port is a flat vector, so "
+                "its length has to be known at import time — export the model with a fixed input shape"
+            )
+        return int(np.prod(declared))
+
+    def _flatten_port(self, node_id: int, name: str) -> int:
+        """Flatten one exposed tensor to the 1-D form a port carries.
+
+        Raises:
+            ValueError: On a rank-3+ value. Every VM value is 1-D or 2-D, so this
+                is a guard against a future op that breaks that invariant rather
+                than a case the import can reach — flattening it would reorder
+                the axes silently.
+        """
+        value = self.value_of(node_id)
+        if value.ndim <= 1:
+            return node_id
+        if value.ndim == 2:
+            return self.emit("reshape", [node_id], target_shape=(int(np.prod(value.shape)),))
+        raise ValueError(
+            f"graph output {name!r} is rank-{value.ndim} {value.shape}; a port is a flat vector, and the VM "
+            "holds 1-D and 2-D values only — squeeze or reduce the output inside the model"
+        )
+
+    def _emit_all(self, nodes: list[Any], needed: set[int]) -> None:
+        """Translate every reachable ONNX node in topological order."""
+        for idx in sorted(needed):
+            pending = self._pending_qkv.pop(idx, None)
+            if pending is not None:
+                self._emit_qkv_parts(*pending)
+            for alias, source in self._pending_alias.pop(idx, []):
+                self.bind(alias, self.tensor(source))
+            if idx in self._skip:
+                continue
+            node = nodes[idx]
+            self.emit_node(node, _onnx_attrs(node), idx)
 
     def _resolve_ports(self, graph_proto: Any, real_inputs: list[str]) -> tuple[str, list[int], int]:
         """Resolve the observation input name, its indices, and ``n_x``.
@@ -2948,6 +3101,7 @@ def import_onnx_policy(
     obs_cfg: dict | None = None,
     action_cfg: dict | None = None,
     output_name: str | None = None,
+    ports_cfg: dict | None = None,
 ) -> ComposedGraph:
     """Translate an ONNX policy into a memoryless composed graph.
 
@@ -2971,18 +3125,32 @@ def import_onnx_policy(
             (which must be given together — the lowerer cannot emit ``±inf``).
         output_name: ONNX tensor to import as the action. Defaults to the
             model's first declared output.
+        ports_cfg: Port-contract config, mirroring a ``[ports]`` TOML table.
+            ``mode = "graph"`` imports the ONNX graph as the interface itself
+            instead of as a policy: every graph input becomes an input port and
+            every output an output port, both named after the ONNX tensor, with
+            no observation encoder, action space or ``epsilon`` port. ``outputs``
+            optionally selects a subset by name. The default, ``mode = "policy"``,
+            is the behaviour described above and is byte-identical.
 
     Returns:
         A :class:`ComposedGraph` ready for ``interpret`` or ``lower_zig``. Its
         input ports are ``state`` and, for a sampling action space,
-        ``epsilon``.
+        ``epsilon`` — or, in graph mode, the graph's own input tensors.
 
     Raises:
         ImportError: If the ``onnx`` package is not installed.
         ValueError: On a malformed model/config or an unsupported layout.
         NotImplementedError: On an unsupported ONNX op or attribute.
     """
-    return _OnnxImporter(model_path, n_x=n_x, obs_cfg=obs_cfg, action_cfg=action_cfg, output_name=output_name).build()
+    return _OnnxImporter(
+        model_path,
+        n_x=n_x,
+        obs_cfg=obs_cfg,
+        action_cfg=action_cfg,
+        output_name=output_name,
+        ports_cfg=ports_cfg,
+    ).build()
 
 
 def _onnx_glue_eval(op_type: str, values: list[Any], attrs: dict[str, Any], numpy_helper: Any) -> np.ndarray:
