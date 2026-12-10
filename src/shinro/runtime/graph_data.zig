@@ -22,12 +22,12 @@ pub const Node = struct {
     vec: bool,
 };
 
-pub const buf_len = 183;
+pub const buf_len = 48;
 pub const has_solve_qp = false;
 pub const n_outputs = 1;
 
 pub const offsets = [_]usize{
-    0, 3, 6, 9, 12, 21, 21, 24, 24, 27, 30, 39, 48, 48, 57, 66, 75, 75, 84, 93, 102, 111, 114, 114, 117, 120, 123, 126, 129, 138, 147, 156, 159, 159, 162, 165, 168, 171, 180,
+    36, 39, 42, 9, 0, 0, 12, 0, 9, 45, 9, 0, 0, 9, 0, 18, 0, 0, 18, 27, 0, 18, 0, 21, 24, 18, 21, 27, 18, 0, 18, 0, 0, 3, 9, 0, 0, 0, 0,
 };
 
 pub const nodes = [_]Node{

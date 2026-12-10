@@ -1,6 +1,6 @@
 {
-  "buf_bytes": 1464,
-  "buf_len": 183,
+  "buf_bytes": 384,
+  "buf_len": 48,
   "clip_blob_bytes": 48,
   "clip_blob_len": 3,
   "const_blob_bytes": 432,
@@ -48,13 +48,15 @@
       ]
     }
   ],
+  "max_live_bytes": 384,
+  "max_live_len": 48,
   "nodes": [
     {
       "aux": 0,
       "cols": 1,
       "i": 0,
       "inputs": [],
-      "offset": 0,
+      "offset": 36,
       "op": "input",
       "rows": 3,
       "vm_op": "inp"
@@ -64,7 +66,7 @@
       "cols": 1,
       "i": 1,
       "inputs": [],
-      "offset": 3,
+      "offset": 39,
       "op": "input",
       "rows": 3,
       "vm_op": "inp"
@@ -74,7 +76,7 @@
       "cols": 1,
       "i": 2,
       "inputs": [],
-      "offset": 6,
+      "offset": 42,
       "op": "input",
       "rows": 3,
       "vm_op": "inp"
@@ -94,7 +96,7 @@
       "cols": 3,
       "i": 4,
       "inputs": [],
-      "offset": 12,
+      "offset": 0,
       "op": "input",
       "rows": 3,
       "vm_op": "inp"
@@ -104,7 +106,7 @@
       "cols": 3,
       "i": 5,
       "inputs": [],
-      "offset": 21,
+      "offset": 0,
       "op": "const",
       "rows": 3,
       "vm_op": "cst"
@@ -117,7 +119,7 @@
         5,
         3
       ],
-      "offset": 21,
+      "offset": 12,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -127,7 +129,7 @@
       "cols": 3,
       "i": 7,
       "inputs": [],
-      "offset": 24,
+      "offset": 0,
       "op": "const",
       "rows": 3,
       "vm_op": "cst"
@@ -140,7 +142,7 @@
         7,
         2
       ],
-      "offset": 24,
+      "offset": 9,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -153,7 +155,7 @@
         6,
         8
       ],
-      "offset": 27,
+      "offset": 45,
       "op": "add",
       "rows": 3,
       "vm_op": "add"
@@ -166,7 +168,7 @@
         5,
         4
       ],
-      "offset": 30,
+      "offset": 9,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -179,7 +181,7 @@
         10,
         5
       ],
-      "offset": 39,
+      "offset": 0,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -189,7 +191,7 @@
       "cols": 3,
       "i": 12,
       "inputs": [],
-      "offset": 48,
+      "offset": 0,
       "op": "const",
       "rows": 3,
       "vm_op": "cst"
@@ -202,7 +204,7 @@
         11,
         12
       ],
-      "offset": 48,
+      "offset": 9,
       "op": "add",
       "rows": 3,
       "vm_op": "add"
@@ -215,7 +217,7 @@
         5,
         13
       ],
-      "offset": 57,
+      "offset": 0,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -228,7 +230,7 @@
         14,
         5
       ],
-      "offset": 66,
+      "offset": 18,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -238,7 +240,7 @@
       "cols": 3,
       "i": 16,
       "inputs": [],
-      "offset": 75,
+      "offset": 0,
       "op": "const",
       "rows": 3,
       "vm_op": "cst"
@@ -251,7 +253,7 @@
         15,
         16
       ],
-      "offset": 75,
+      "offset": 0,
       "op": "add",
       "rows": 3,
       "vm_op": "add"
@@ -264,7 +266,7 @@
         13,
         5
       ],
-      "offset": 84,
+      "offset": 18,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -276,7 +278,7 @@
       "inputs": [
         17
       ],
-      "offset": 93,
+      "offset": 27,
       "op": "inv",
       "rows": 3,
       "vm_op": "inv"
@@ -289,7 +291,7 @@
         18,
         19
       ],
-      "offset": 102,
+      "offset": 0,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -302,7 +304,7 @@
         5,
         9
       ],
-      "offset": 111,
+      "offset": 18,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -312,7 +314,7 @@
       "cols": 3,
       "i": 22,
       "inputs": [],
-      "offset": 114,
+      "offset": 0,
       "op": "const",
       "rows": 3,
       "vm_op": "cst"
@@ -325,7 +327,7 @@
         22,
         2
       ],
-      "offset": 114,
+      "offset": 21,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -338,7 +340,7 @@
         21,
         23
       ],
-      "offset": 117,
+      "offset": 24,
       "op": "add",
       "rows": 3,
       "vm_op": "add"
@@ -351,7 +353,7 @@
         0,
         24
       ],
-      "offset": 120,
+      "offset": 18,
       "op": "sub",
       "rows": 3,
       "vm_op": "sub"
@@ -364,7 +366,7 @@
         20,
         25
       ],
-      "offset": 123,
+      "offset": 21,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -377,7 +379,7 @@
         9,
         26
       ],
-      "offset": 126,
+      "offset": 27,
       "op": "add",
       "rows": 3,
       "vm_op": "add"
@@ -390,7 +392,7 @@
         20,
         5
       ],
-      "offset": 129,
+      "offset": 18,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -403,7 +405,7 @@
         5,
         28
       ],
-      "offset": 138,
+      "offset": 0,
       "op": "sub",
       "rows": 3,
       "vm_op": "sub"
@@ -416,7 +418,7 @@
         29,
         13
       ],
-      "offset": 147,
+      "offset": 18,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -429,7 +431,7 @@
         1,
         27
       ],
-      "offset": 156,
+      "offset": 0,
       "op": "sub",
       "rows": 3,
       "vm_op": "sub"
@@ -439,7 +441,7 @@
       "cols": 3,
       "i": 32,
       "inputs": [],
-      "offset": 159,
+      "offset": 0,
       "op": "const",
       "rows": 3,
       "vm_op": "cst"
@@ -452,7 +454,7 @@
         32,
         31
       ],
-      "offset": 159,
+      "offset": 3,
       "op": "matmul",
       "rows": 3,
       "vm_op": "matmul"
@@ -464,7 +466,7 @@
       "inputs": [
         33
       ],
-      "offset": 162,
+      "offset": 9,
       "op": "clip",
       "rows": 3,
       "vm_op": "clip"
@@ -476,7 +478,7 @@
       "inputs": [
         34
       ],
-      "offset": 165,
+      "offset": 0,
       "op": "output",
       "rows": 3,
       "vm_op": "out"
@@ -488,7 +490,7 @@
       "inputs": [
         27
       ],
-      "offset": 168,
+      "offset": 0,
       "op": "output",
       "rows": 3,
       "vm_op": "out"
@@ -500,7 +502,7 @@
       "inputs": [
         30
       ],
-      "offset": 171,
+      "offset": 0,
       "op": "output",
       "rows": 3,
       "vm_op": "out"
@@ -512,7 +514,7 @@
       "inputs": [
         34
       ],
-      "offset": 180,
+      "offset": 0,
       "op": "output",
       "rows": 3,
       "vm_op": "out"
@@ -582,5 +584,6 @@
         3
       ]
     }
-  ]
+  ],
+  "workspace_reuse_ratio": 1.0
 }

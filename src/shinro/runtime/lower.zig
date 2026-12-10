@@ -373,577 +373,616 @@ pub fn Vm(comptime Ctx: type) type {
         pub inline fn step(inputs: [*]const f64, outputs: [*]f64, state_out: [*]f64) void {
             @setEvalBranchQuota(1_000_000);
 
-            inline for (g.nodes, 0..) |node, i| {
+            inline for (g.nodes, 0..) |node, idx| {
                 // Const nodes own no workspace slot: their data lives in the baked blob
                 // and consumers read it in place (node_input_at / the contraction arms).
                 // Skipping them keeps buf_len to the real working set and means no slice
                 // is ever taken at a const node's (unused) offset.
                 if (node.op == .cst or node.op == .cst_f32) continue;
+                execNode(idx, inputs, outputs, state_out);
+            }
+        }
 
-                const out = workspace[g.offsets[i]..][0 .. node.rows * node.cols];
+        /// Execute one node of the lowered table in its own stack frame.
+        ///
+        /// `node_idx` is a `comptime` parameter, so `node`, its `rows`/`cols` and its
+        /// workspace offset are all compile-time constants: the inner element loops
+        /// unroll exactly as they did when this body was inlined into `step`, and
+        /// there is still no runtime op dispatch.
+        ///
+        /// The split exists for the *frame*. With every node body inlined into a
+        /// single `step`, the combined frame grew with the node count (~0.2-0.7 MB
+        /// per node measured on aarch64 for the CNN policies) because each inlined
+        /// body's temporaries and register spills had to coexist in one function —
+        /// a 290-node MobileNetV2 kernel needed more than 64 MiB of stack. `noinline`
+        /// gives each node a frame bounded by its own body, so the requirement is
+        /// independent of node count and a large kernel runs on the default 8 MiB
+        /// thread stack instead of demanding `prlimit --stack` from every caller.
+        ///
+        /// The cost is one non-inlined call per node per tick, negligible against
+        /// the millions of multiply-accumulates a tick performs.
+        ///
+        /// Args:
+        ///     node_idx: The node's index in `g.nodes` (comptime).
+        ///     inputs: Flat buffer of this tick's host inputs.
+        ///     outputs: Flat buffer for this tick's output ports.
+        ///     state_out: Flat buffer for this tick's recurrent state outputs.
+        noinline fn execNode(comptime node_idx: usize, inputs: [*]const f64, outputs: [*]f64, state_out: [*]f64) void {
+            @setEvalBranchQuota(1_000_000);
+            const node = g.nodes[node_idx];
+            const i = node_idx;
 
-                switch (node.op) {
-                    // Unreachable (consts are skipped above); kept for exhaustiveness.
-                    .cst, .cst_f32 => {},
-                    .inp => {
-                        for (0..node.rows * node.cols) |j| out[j] = inputs[node.aux + j];
-                    },
-                    .out => {
-                        const src = node_input(g.nodes[0..], node, &workspace);
-                        if (node.aux < g.n_outputs) {
-                            for (0..node.rows * node.cols) |j| outputs[g.output_offsets[node.aux] + j] = src[j];
-                        } else {
-                            for (0..node.rows * node.cols) |j| state_out[g.state_offsets[node.aux - g.n_outputs] + j] = src[j];
+            const out = workspace[g.offsets[i]..][0 .. node.rows * node.cols];
+
+            switch (node.op) {
+                // Unreachable (consts are skipped above); kept for exhaustiveness.
+                .cst, .cst_f32 => {},
+                .inp => {
+                    for (0..node.rows * node.cols) |j| out[j] = inputs[node.aux + j];
+                },
+                .out => {
+                    const src = node_input(g.nodes[0..], node, &workspace);
+                    if (node.aux < g.n_outputs) {
+                        for (0..node.rows * node.cols) |j| outputs[g.output_offsets[node.aux] + j] = src[j];
+                    } else {
+                        for (0..node.rows * node.cols) |j| state_out[g.state_offsets[node.aux - g.n_outputs] + j] = src[j];
+                    }
+                },
+                .matmul => {
+                    const a = node_input(g.nodes[0..], node, &workspace);
+                    const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                    const left = g.nodes[node.inputs[0]];
+                    const right = g.nodes[node.inputs[1]];
+                    if (left.vec) {
+                        // vecmat: (k,) @ (k, n) -> (n,) — a genuinely 1-D left operand
+                        const r = la.vecmat(left.rows, node.rows, a, b);
+                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    } else if (right.vec) {
+                        // matvec: (m, k) @ (k,) -> (m,)
+                        const r = la.matvec(node.rows, right.rows, f64, a, b);
+                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    } else {
+                        // matmul: (m, k) @ (k, n) -> (m, n); also covers (m,1)@(1,n) (k=1)
+                        const r = la.matmul(node.rows, left.cols, node.cols, a, b);
+                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    }
+                },
+                .add => ew2(g.nodes[0..], node, i, &workspace, .add),
+                .sub => ew2(g.nodes[0..], node, i, &workspace, .sub),
+                .mul => ew2(g.nodes[0..], node, i, &workspace, .mul),
+                .div => ew2(g.nodes[0..], node, i, &workspace, .div),
+                .ne => ew2(g.nodes[0..], node, i, &workspace, .ne),
+                .lt => ew2(g.nodes[0..], node, i, &workspace, .lt),
+                .pow => ew2(g.nodes[0..], node, i, &workspace, .pow),
+                .mod => ew2(g.nodes[0..], node, i, &workspace, .mod),
+                .neg => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| out[j] = -s[j];
+                },
+                .abs => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| out[j] = @abs(s[j]);
+                },
+                .sign => {
+                    // Matches np.sign: -1 / 0 / +1 (0 maps to 0, not +1).
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| {
+                        out[j] = if (s[j] > 0.0) 1.0 else if (s[j] < 0.0) -1.0 else 0.0;
+                    }
+                },
+                .transpose => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    // True 2-D transpose: out (node.rows, node.cols) = src.T, so
+                    // out[i][j] = src[j][i] — flat out[i*node.cols + j] =
+                    // s[j*src.cols + i]. (The old form baked in the square case's
+                    // stride symmetry and silently scrambled non-square inputs.)
+                    for (0..node.rows) |oi| {
+                        for (0..node.cols) |oj| out[oi * node.cols + oj] = s[oj * g.nodes[node.inputs[0]].cols + oi];
+                    }
+                },
+                .inv => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.inv(node.rows, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .cholesky => {
+                    // Square symmetric-PD matrix only: L @ L.T == a. Non-square or
+                    // 1-D operands have no Cholesky factor, so reject at comptime.
+                    comptime {
+                        if (node.vec or node.rows != node.cols)
+                            @compileError("cholesky op requires a square 2-D matrix");
+                    }
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.cholesky(node.rows, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .reshape => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| out[j] = s[j];
+                },
+                .clip => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    // aux packs (table_index << 1) | scalar. A scalar bound is
+                    // stored once per node and broadcast here; only a genuinely
+                    // per-element bound (rare) steps through the table by j.
+                    // Expanding the scalar instead cost one table entry per
+                    // output element — the 93 MiB mobilenetv2 clip_blob.
+                    const base = node.aux >> 1;
+                    const scalar = (node.aux & 1) == 1;
+                    for (0..node.rows * node.cols) |j| {
+                        const k = if (scalar) base else base + j;
+                        out[j] = std.math.clamp(s[j], g.clip_lo[k], g.clip_hi[k]);
+                    }
+                },
+                .where_op => {
+                    const cond = node_input(g.nodes[0..], node, &workspace);
+                    const a = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                    const b = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                    const cond_n = g.nodes[node.inputs[0]];
+                    const a_n = g.nodes[node.inputs[1]];
+                    const b_n = g.nodes[node.inputs[2]];
+                    for (0..node.rows) |oi| {
+                        for (0..node.cols) |oj| {
+                            const f = oi * node.cols + oj;
+                            const c = cond[if (cond_n.rows * cond_n.cols == 1) 0 else f];
+                            const av = a[bcast_flat(a_n, a_n.vec, node.rows, node.cols, oi, oj)];
+                            const bv = b[bcast_flat(b_n, b_n.vec, node.rows, node.cols, oi, oj)];
+                            out[f] = if (c != 0.0) av else bv;
                         }
-                    },
-                    .matmul => {
-                        const a = node_input(g.nodes[0..], node, &workspace);
-                        const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const left = g.nodes[node.inputs[0]];
-                        const right = g.nodes[node.inputs[1]];
-                        if (left.vec) {
-                            // vecmat: (k,) @ (k, n) -> (n,) — a genuinely 1-D left operand
-                            const r = la.vecmat(left.rows, node.rows, a, b);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
-                        } else if (right.vec) {
-                            // matvec: (m, k) @ (k,) -> (m,)
-                            const r = la.matvec(node.rows, right.rows, f64, a, b);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
-                        } else {
-                            // matmul: (m, k) @ (k, n) -> (m, n); also covers (m,1)@(1,n) (k=1)
-                            const r = la.matmul(node.rows, left.cols, node.cols, a, b);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
-                        }
-                    },
-                    .add => ew2(g.nodes[0..], node, i, &workspace, .add),
-                    .sub => ew2(g.nodes[0..], node, i, &workspace, .sub),
-                    .mul => ew2(g.nodes[0..], node, i, &workspace, .mul),
-                    .div => ew2(g.nodes[0..], node, i, &workspace, .div),
-                    .ne => ew2(g.nodes[0..], node, i, &workspace, .ne),
-                    .lt => ew2(g.nodes[0..], node, i, &workspace, .lt),
-                    .pow => ew2(g.nodes[0..], node, i, &workspace, .pow),
-                    .mod => ew2(g.nodes[0..], node, i, &workspace, .mod),
-                    .neg => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| out[j] = -s[j];
-                    },
-                    .abs => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| out[j] = @abs(s[j]);
-                    },
-                    .sign => {
-                        // Matches np.sign: -1 / 0 / +1 (0 maps to 0, not +1).
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| {
-                            out[j] = if (s[j] > 0.0) 1.0 else if (s[j] < 0.0) -1.0 else 0.0;
-                        }
-                    },
-                    .transpose => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        // True 2-D transpose: out (node.rows, node.cols) = src.T, so
-                        // out[i][j] = src[j][i] — flat out[i*node.cols + j] =
-                        // s[j*src.cols + i]. (The old form baked in the square case's
-                        // stride symmetry and silently scrambled non-square inputs.)
-                        for (0..node.rows) |oi| {
-                            for (0..node.cols) |oj| out[oi * node.cols + oj] = s[oj * g.nodes[node.inputs[0]].cols + oi];
-                        }
-                    },
-                    .inv => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.inv(node.rows, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .cholesky => {
-                        // Square symmetric-PD matrix only: L @ L.T == a. Non-square or
-                        // 1-D operands have no Cholesky factor, so reject at comptime.
-                        comptime {
-                            if (node.vec or node.rows != node.cols)
-                                @compileError("cholesky op requires a square 2-D matrix");
-                        }
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.cholesky(node.rows, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .reshape => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| out[j] = s[j];
-                    },
-                    .clip => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| {
-                            out[j] = std.math.clamp(s[j], g.clip_lo[node.aux + j], g.clip_hi[node.aux + j]);
-                        }
-                    },
-                    .where_op => {
-                        const cond = node_input(g.nodes[0..], node, &workspace);
-                        const a = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const b = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const cond_n = g.nodes[node.inputs[0]];
-                        const a_n = g.nodes[node.inputs[1]];
-                        const b_n = g.nodes[node.inputs[2]];
-                        for (0..node.rows) |oi| {
-                            for (0..node.cols) |oj| {
-                                const f = oi * node.cols + oj;
-                                const c = cond[if (cond_n.rows * cond_n.cols == 1) 0 else f];
-                                const av = a[bcast_flat(a_n, a_n.vec, node.rows, node.cols, oi, oj)];
-                                const bv = b[bcast_flat(b_n, b_n.vec, node.rows, node.cols, oi, oj)];
-                                out[f] = if (c != 0.0) av else bv;
-                            }
-                        }
-                    },
-                    .any => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        var found = false;
-                        for (0..g.nodes[node.inputs[0]].rows * g.nodes[node.inputs[0]].cols) |j| {
-                            if (s[j] != 0.0) found = true;
-                        }
-                        out[0] = if (found) 1.0 else 0.0;
-                    },
-                    // deterministic-policy ops (issue #13): elementwise maps, a
-                    // reduction (argmax), an expansion (one_hot), and shape glue
-                    // (copy / slice). None allocate — all iterate comptime-known
-                    // flat buffers. tanh/relu/exp preserve shape; argmax collapses
-                    // to a scalar (stored as f64 in the buffer); one_hot expands a
-                    // scalar index to a depth-row; copy/slice are flat copies with
-                    // slice's `aux` holding the input offset.
-                    .copy => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| out[j] = s[j];
-                    },
-                    .tanh => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.tanh(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .relu => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.relu(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .sigmoid => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.sigmoid(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .softmax => {
-                        // Last-axis softmax (numpy axis=-1). A 1-D node is stored as
-                        // rows=n, cols=1, vec=true — treat it as a single row of
-                        // length n (rows*cols), never as n rows of length 1.
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = if (node.vec)
-                            la.softmax_rows(1, node.rows, s)
-                        else
-                            la.softmax_rows(node.rows, node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .gelu => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.gelu(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .elu => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.elu(node.rows * node.cols, g.elu_alpha[node.aux], s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    // .leaky_relu — x if x >= 0 else alpha*x. No linalg kernel (no exp):
-                    // alpha is baked into g.leaky_relu_alpha (aux = table index), like
-                    // elu's slope. At x == 0 both branches give 0.
-                    .leaky_relu => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const alpha = g.leaky_relu_alpha[node.aux];
-                        for (0..node.rows * node.cols) |j| out[j] = if (s[j] >= 0.0) s[j] else alpha * s[j];
-                    },
-                    // .layernorm — last-axis normalization (the canonical torch
-                    // nn.LayerNorm / ONNX LayerNormalization form): per row
-                    // (a - mean) * rstd * scale + bias with the biased variance. The
-                    // scale/bias operands are ONNX Scale/B, one entry per normalized
-                    // feature; eps is baked into g.layernorm_eps (aux = table index).
-                    // A 1-D node is a single row (rows=n, cols=1, vec=true) and must be
-                    // normalized as layernorm_rows(1, n), never as n rows of length 1.
-                    // The comptime gate rejects a scale/bias that is not the (cols,)
-                    // feature vector rather than reading past the operand's slot.
-                    .layernorm => {
-                        const a = node_input(g.nodes[0..], node, &workspace);
-                        const scale = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const bias = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const scale_n = g.nodes[node.inputs[1]];
-                        const bias_n = g.nodes[node.inputs[2]];
-                        comptime {
-                            const n = if (node.vec) node.rows else node.cols;
-                            if (scale_n.rows * scale_n.cols != n) {
-                                @compileError("layernorm: scale must have one entry per normalized feature (cols)");
-                            }
-                            if (bias_n.rows * bias_n.cols != n) {
-                                @compileError("layernorm: bias must have one entry per normalized feature (cols)");
-                            }
-                        }
-                        const r = la.layernorm_rows(
-                            if (node.vec) 1 else node.rows,
-                            if (node.vec) node.rows else node.cols,
-                            a,
-                            scale,
-                            bias,
-                            g.layernorm_eps[node.aux],
-                        );
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .exp => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.elementwise_exponential(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    // .sqrt / .log — elementwise maps of the std builtins, so they need
-                    // no linalg kernel (like .pow's std.math.pow). Negative sqrt / log
-                    // operands are NaN on both engines (numpy and Zig agree).
-                    .sqrt => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| out[j] = @sqrt(s[j]);
-                    },
-                    .log => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        for (0..node.rows * node.cols) |j| out[j] = @log(s[j]);
-                    },
-                    .sin => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.sin_vec(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .cos => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const r = la.cos_vec(node.rows * node.cols, s);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .argmax => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const n_in = g.nodes[node.inputs[0]].rows * g.nodes[node.inputs[0]].cols;
-                        const idx = la.argmax(n_in, s);
-                        out[0] = @floatFromInt(idx);
-                    },
-                    .min => {
-                        // Minimum reduction; aux selects numpy's axis (0 = None / full,
-                        // 1 = axis 0 down columns, 2 = axis 1 across rows). The output
-                        // shape was fixed at trace time, so rows*cols is the exact
-                        // element count the chosen reduction produces.
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const src = g.nodes[node.inputs[0]];
-                        if (node.aux == 0) {
-                            const r = la.min_all(src.rows * src.cols, s);
-                            out[0] = r[0];
-                        } else if (node.aux == 1) {
-                            const r = la.min_axis0(src.rows, src.cols, s);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
-                        } else {
-                            const r = la.min_axis1(src.rows, src.cols, s);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
-                        }
-                    },
-                    .one_hot => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const idx: usize = @intFromFloat(s[0]);
-                        const r = la.onehot(node.rows, idx);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    .slice => {
-                        const s = node_input(g.nodes[0..], node, &workspace);
-                        const src = g.nodes[node.inputs[0]];
-                        if (src.vec) {
-                            // 1-D source: aux is the flat element offset.
-                            for (0..node.rows * node.cols) |j| out[j] = s[node.aux + j];
-                        } else {
-                            // 2-D source: the interpreter slices ROWS (x[start:stop]
-                            // along axis 0), so out[i][j] = src[start + i][j].
-                            for (0..node.rows) |oi| {
-                                for (0..node.cols) |oj| out[oi * node.cols + oj] = s[(node.aux + oi) * src.cols + oj];
-                            }
-                        }
-                    },
-                    // stack([a, b, ...]) along a new leading axis (numpy axis=0). Each
-                    // input contributes its flat length to consecutive output rows; all
-                    // inputs share the same shape (enforced at trace time), so the
-                    // output flat length is n_inputs * in_len == node.rows * node.cols.
-                    .stack => {
-                        for (node.inputs, 0..) |inp_idx, row| {
-                            const src = node_input_at(g.nodes[0..], inp_idx, &workspace);
-                            const in_len = g.nodes[inp_idx].rows * g.nodes[inp_idx].cols;
-                            for (0..in_len) |j| out[row * in_len + j] = src[j];
-                        }
-                    },
-                    // .gemm — fused dense layer: out = alpha*(A@B') + beta*C in one
-                    // pass (linalg.gemm). Covers the ONNX importer's Gemm: the
-                    // contraction, the alpha/beta scales, the optional transB (torch
-                    // nn.Linear weight layout, read by striding rather than
-                    // materializing a transpose), and the bias add are a single kernel.
-                    // alpha/beta are baked into g.gemm_alpha/gemm_beta; aux packs the
-                    // table index in the upper bits and the transB flag in bit 0. A
-                    // 1-D activation (vec) is treated as a single row (m = 1).
-                    .gemm => {
-                        const a = node_input(g.nodes[0..], node, &workspace);
-                        const c = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const a_n = g.nodes[node.inputs[0]];
-                        const b_n = g.nodes[node.inputs[1]];
-                        const c_n = g.nodes[node.inputs[2]];
-                        const alpha = g.gemm_alpha[node.aux / 2];
-                        const beta = g.gemm_beta[node.aux / 2];
-                        const rb = node.aux % 2 == 1;
-                        const clen = c_n.rows * c_n.cols;
-                        const m = if (node.vec) 1 else node.rows;
-                        const k = if (a_n.vec) a_n.rows else a_n.cols;
+                    }
+                },
+                .any => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    var found = false;
+                    for (0..g.nodes[node.inputs[0]].rows * g.nodes[node.inputs[0]].cols) |j| {
+                        if (s[j] != 0.0) found = true;
+                    }
+                    out[0] = if (found) 1.0 else 0.0;
+                },
+                // deterministic-policy ops (issue #13): elementwise maps, a
+                // reduction (argmax), an expansion (one_hot), and shape glue
+                // (copy / slice). None allocate — all iterate comptime-known
+                // flat buffers. tanh/relu/exp preserve shape; argmax collapses
+                // to a scalar (stored as f64 in the buffer); one_hot expands a
+                // scalar index to a depth-row; copy/slice are flat copies with
+                // slice's `aux` holding the input offset.
+                .copy => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| out[j] = s[j];
+                },
+                .tanh => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.tanh(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .relu => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.relu(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .sigmoid => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.sigmoid(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .softmax => {
+                    // Last-axis softmax (numpy axis=-1). A 1-D node is stored as
+                    // rows=n, cols=1, vec=true — treat it as a single row of
+                    // length n (rows*cols), never as n rows of length 1.
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = if (node.vec)
+                        la.softmax_rows(1, node.rows, s)
+                    else
+                        la.softmax_rows(node.rows, node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .gelu => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.gelu(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .elu => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.elu(node.rows * node.cols, g.elu_alpha[node.aux], s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                // .leaky_relu — x if x >= 0 else alpha*x. No linalg kernel (no exp):
+                // alpha is baked into g.leaky_relu_alpha (aux = table index), like
+                // elu's slope. At x == 0 both branches give 0.
+                .leaky_relu => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const alpha = g.leaky_relu_alpha[node.aux];
+                    for (0..node.rows * node.cols) |j| out[j] = if (s[j] >= 0.0) s[j] else alpha * s[j];
+                },
+                // .layernorm — last-axis normalization (the canonical torch
+                // nn.LayerNorm / ONNX LayerNormalization form): per row
+                // (a - mean) * rstd * scale + bias with the biased variance. The
+                // scale/bias operands are ONNX Scale/B, one entry per normalized
+                // feature; eps is baked into g.layernorm_eps (aux = table index).
+                // A 1-D node is a single row (rows=n, cols=1, vec=true) and must be
+                // normalized as layernorm_rows(1, n), never as n rows of length 1.
+                // The comptime gate rejects a scale/bias that is not the (cols,)
+                // feature vector rather than reading past the operand's slot.
+                .layernorm => {
+                    const a = node_input(g.nodes[0..], node, &workspace);
+                    const scale = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                    const bias = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                    const scale_n = g.nodes[node.inputs[1]];
+                    const bias_n = g.nodes[node.inputs[2]];
+                    comptime {
                         const n = if (node.vec) node.rows else node.cols;
-                        // The weight operand's dtype is a comptime property of its
-                        // source node: an f32-exact weight baked into const_blob_f32
-                        // selects the mixed-dtype kernel, which widens each weight to
-                        // f64 inside the vector lane. The accumulation is still f64, so
-                        // the result is unchanged while the weight bytes are halved.
-                        if (b_n.op == .cst_f32) {
-                            const b32 = g.const_blob_f32[b_n.aux..][0 .. b_n.rows * b_n.cols];
-                            const r = la.gemm(m, k, n, alpha, beta, rb, f32, a, b32, c, clen);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
-                        } else {
-                            const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                            const r = la.gemm(m, k, n, alpha, beta, rb, f64, a, b, c, clen);
-                            for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        if (scale_n.rows * scale_n.cols != n) {
+                            @compileError("layernorm: scale must have one entry per normalized feature (cols)");
                         }
-                    },
-                    // .conv — convolution: out = conv(x) + bias, one fused node over
-                    // conv.Conv2d (im2col → la.gemm → channel-major copy-out), with
-                    // 1-D as the h = 1 case. Operands [x, w, b]: x is
-                    // (channel_in, h_in*w_in) row-major, w is (weight_rows, patch_len)
-                    // — (cout_g, …) when shared, (channel_out, …) when grouped — and b
-                    // is (channel_out,) or a scalar. Geometry, the weight-shape gate and
-                    // the output-length gate all live in ConvType, so the scratch scan
-                    // resolves exactly the config this arm runs.
-                    .conv => {
-                        const x = node_input(g.nodes[0..], node, &workspace);
-                        const b = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const w_n = g.nodes[node.inputs[1]];
-                        const b_n = g.nodes[node.inputs[2]];
-                        const C = ConvType(g, node);
-
-                        // An f32-exact weight baked into const_blob_f32 selects the
-                        // mixed-dtype path — node_input_at knows only .cst, so the f32
-                        // blob is sliced here exactly as in the .gemm arm.
-                        const r = if (w_n.op == .cst_f32) blk: {
-                            const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                            break :blk C.forward(f32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
-                        } else blk: {
-                            const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                            break :blk C.forward(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
-                        };
+                        if (bias_n.rows * bias_n.cols != n) {
+                            @compileError("layernorm: bias must have one entry per normalized feature (cols)");
+                        }
+                    }
+                    const r = la.layernorm_rows(
+                        if (node.vec) 1 else node.rows,
+                        if (node.vec) node.rows else node.cols,
+                        a,
+                        scale,
+                        bias,
+                        g.layernorm_eps[node.aux],
+                    );
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .exp => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.elementwise_exponential(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                // .sqrt / .log — elementwise maps of the std builtins, so they need
+                // no linalg kernel (like .pow's std.math.pow). Negative sqrt / log
+                // operands are NaN on both engines (numpy and Zig agree).
+                .sqrt => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| out[j] = @sqrt(s[j]);
+                },
+                .log => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    for (0..node.rows * node.cols) |j| out[j] = @log(s[j]);
+                },
+                .sin => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.sin_vec(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .cos => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const r = la.cos_vec(node.rows * node.cols, s);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .argmax => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const n_in = g.nodes[node.inputs[0]].rows * g.nodes[node.inputs[0]].cols;
+                    const idx = la.argmax(n_in, s);
+                    out[0] = @floatFromInt(idx);
+                },
+                .min => {
+                    // Minimum reduction; aux selects numpy's axis (0 = None / full,
+                    // 1 = axis 0 down columns, 2 = axis 1 across rows). The output
+                    // shape was fixed at trace time, so rows*cols is the exact
+                    // element count the chosen reduction produces.
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const src = g.nodes[node.inputs[0]];
+                    if (node.aux == 0) {
+                        const r = la.min_all(src.rows * src.cols, s);
+                        out[0] = r[0];
+                    } else if (node.aux == 1) {
+                        const r = la.min_axis0(src.rows, src.cols, s);
                         for (0..node.rows * node.cols) |j| out[j] = r[j];
-                    },
-                    // .pool — max/average pooling: one window reduction per output
-                    // position over pool.Pool2d, with 1-D as the h = 1 case. One
-                    // operand (x, (channel_in, h_in*w_in) row-major) and no weight, so
-                    // there is no scratch buffer and no dtype seam: the kernel writes
-                    // straight into this node's workspace slot. Geometry, the extent
-                    // gates and the channel-preserving gate all live in PoolType.
-                    .pool => {
-                        const x = node_input(g.nodes[0..], node, &workspace);
-                        const C = PoolType(g, node);
-                        C.forward(x, out[0..C.out_len]);
-                    },
-                    // .lstm / .gru / .rnn — one fused recurrent step each
-                    // (linalg.lstm_cell / gru_cell / rnn_cell). Operands are
-                    // [x, W, R, B, h_prev(, c_prev)] in ONNX layout: W is
-                    // (ngates*H, I), R is (ngates*H, H), B is the stacked Wb ‖ Rb.
-                    // H and I are derived at COMPTIME from the weight and activation
-                    // node shapes, so the kernels carry no runtime shape metadata; a
-                    // weight that is not an exact gate stack, or an output slot that
-                    // is not the size the cell produces, is rejected at compile time
-                    // rather than read out of bounds. gru's linear_before_reset rides
-                    // in aux bit 0.
-                    .lstm => {
-                        const x = node_input(g.nodes[0..], node, &workspace);
-                        const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
-                        const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
-                        const c_prev = node_input_at(g.nodes[0..], node.inputs[5], &workspace);
-                        const w_n = g.nodes[node.inputs[1]];
-                        const r_n = g.nodes[node.inputs[2]];
-                        const x_n = g.nodes[node.inputs[0]];
-                        const H = comptime w_n.rows / 4;
-                        const I = comptime x_n.rows * x_n.cols;
-                        comptime {
-                            if (w_n.rows % 4 != 0) @compileError("lstm: W rows must be 4*H (i,o,f,c gate stack)");
-                            if (w_n.cols != I) @compileError("lstm: W (4H, I) input width must match the activation width");
-                            if (node.rows * node.cols != 2 * H) @compileError("lstm: output slot must be 2*H ([h_next ‖ c_next])");
+                    } else {
+                        const r = la.min_axis1(src.rows, src.cols, s);
+                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    }
+                },
+                .one_hot => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const idx: usize = @intFromFloat(s[0]);
+                    const r = la.onehot(node.rows, idx);
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                .slice => {
+                    const s = node_input(g.nodes[0..], node, &workspace);
+                    const src = g.nodes[node.inputs[0]];
+                    if (src.vec) {
+                        // 1-D source: aux is the flat element offset.
+                        for (0..node.rows * node.cols) |j| out[j] = s[node.aux + j];
+                    } else {
+                        // 2-D source: the interpreter slices ROWS (x[start:stop]
+                        // along axis 0), so out[i][j] = src[start + i][j].
+                        for (0..node.rows) |oi| {
+                            for (0..node.cols) |oj| out[oi * node.cols + oj] = s[(node.aux + oi) * src.cols + oj];
                         }
-                        // W and R always share a blob (the lowerer keeps them coherent),
-                        // so one comptime dtype choice driven by W's op serves both.
-                        if (w_n.op == .cst_f32) {
-                            const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                            const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                            const res = la.lstm_cell(H, I, f32, x, w32, r32, b, h_prev, c_prev);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    }
+                },
+                // stack([a, b, ...]) along a new leading axis (numpy axis=0). Each
+                // input contributes its flat length to consecutive output rows; all
+                // inputs share the same shape (enforced at trace time), so the
+                // output flat length is n_inputs * in_len == node.rows * node.cols.
+                .stack => {
+                    for (node.inputs, 0..) |inp_idx, row| {
+                        const src = node_input_at(g.nodes[0..], inp_idx, &workspace);
+                        const in_len = g.nodes[inp_idx].rows * g.nodes[inp_idx].cols;
+                        for (0..in_len) |j| out[row * in_len + j] = src[j];
+                    }
+                },
+                // .gemm — fused dense layer: out = alpha*(A@B') + beta*C in one
+                // pass (linalg.gemm). Covers the ONNX importer's Gemm: the
+                // contraction, the alpha/beta scales, the optional transB (torch
+                // nn.Linear weight layout, read by striding rather than
+                // materializing a transpose), and the bias add are a single kernel.
+                // alpha/beta are baked into g.gemm_alpha/gemm_beta; aux packs the
+                // table index in the upper bits and the transB flag in bit 0. A
+                // 1-D activation (vec) is treated as a single row (m = 1).
+                .gemm => {
+                    const a = node_input(g.nodes[0..], node, &workspace);
+                    const c = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                    const a_n = g.nodes[node.inputs[0]];
+                    const b_n = g.nodes[node.inputs[1]];
+                    const c_n = g.nodes[node.inputs[2]];
+                    const alpha = g.gemm_alpha[node.aux / 2];
+                    const beta = g.gemm_beta[node.aux / 2];
+                    const rb = node.aux % 2 == 1;
+                    const clen = c_n.rows * c_n.cols;
+                    const m = if (node.vec) 1 else node.rows;
+                    const k = if (a_n.vec) a_n.rows else a_n.cols;
+                    const n = if (node.vec) node.rows else node.cols;
+                    // The weight operand's dtype is a comptime property of its
+                    // source node: an f32-exact weight baked into const_blob_f32
+                    // selects the mixed-dtype kernel, which widens each weight to
+                    // f64 inside the vector lane. The accumulation is still f64, so
+                    // the result is unchanged while the weight bytes are halved.
+                    if (b_n.op == .cst_f32) {
+                        const b32 = g.const_blob_f32[b_n.aux..][0 .. b_n.rows * b_n.cols];
+                        const r = la.gemm(m, k, n, alpha, beta, rb, f32, a, b32, c, clen);
+                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    } else {
+                        const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                        const r = la.gemm(m, k, n, alpha, beta, rb, f64, a, b, c, clen);
+                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    }
+                },
+                // .conv — convolution: out = conv(x) + bias, one fused node over
+                // conv.Conv2d (im2col → la.gemm → channel-major copy-out), with
+                // 1-D as the h = 1 case. Operands [x, w, b]: x is
+                // (channel_in, h_in*w_in) row-major, w is (weight_rows, patch_len)
+                // — (cout_g, …) when shared, (channel_out, …) when grouped — and b
+                // is (channel_out,) or a scalar. Geometry, the weight-shape gate and
+                // the output-length gate all live in ConvType, so the scratch scan
+                // resolves exactly the config this arm runs.
+                .conv => {
+                    const x = node_input(g.nodes[0..], node, &workspace);
+                    const b = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                    const w_n = g.nodes[node.inputs[1]];
+                    const b_n = g.nodes[node.inputs[2]];
+                    const C = ConvType(g, node);
+
+                    // An f32-exact weight baked into const_blob_f32 selects the
+                    // mixed-dtype path — node_input_at knows only .cst, so the f32
+                    // blob is sliced here exactly as in the .gemm arm.
+                    const r = if (w_n.op == .cst_f32) blk: {
+                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
+                        break :blk C.forward(f32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
+                    } else blk: {
+                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                        break :blk C.forward(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
+                    };
+                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                },
+                // .pool — max/average pooling: one window reduction per output
+                // position over pool.Pool2d, with 1-D as the h = 1 case. One
+                // operand (x, (channel_in, h_in*w_in) row-major) and no weight, so
+                // there is no scratch buffer and no dtype seam: the kernel writes
+                // straight into this node's workspace slot. Geometry, the extent
+                // gates and the channel-preserving gate all live in PoolType.
+                .pool => {
+                    const x = node_input(g.nodes[0..], node, &workspace);
+                    const C = PoolType(g, node);
+                    C.forward(x, out[0..C.out_len]);
+                },
+                // .lstm / .gru / .rnn — one fused recurrent step each
+                // (linalg.lstm_cell / gru_cell / rnn_cell). Operands are
+                // [x, W, R, B, h_prev(, c_prev)] in ONNX layout: W is
+                // (ngates*H, I), R is (ngates*H, H), B is the stacked Wb ‖ Rb.
+                // H and I are derived at COMPTIME from the weight and activation
+                // node shapes, so the kernels carry no runtime shape metadata; a
+                // weight that is not an exact gate stack, or an output slot that
+                // is not the size the cell produces, is rejected at compile time
+                // rather than read out of bounds. gru's linear_before_reset rides
+                // in aux bit 0.
+                .lstm => {
+                    const x = node_input(g.nodes[0..], node, &workspace);
+                    const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
+                    const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
+                    const c_prev = node_input_at(g.nodes[0..], node.inputs[5], &workspace);
+                    const w_n = g.nodes[node.inputs[1]];
+                    const r_n = g.nodes[node.inputs[2]];
+                    const x_n = g.nodes[node.inputs[0]];
+                    const H = comptime w_n.rows / 4;
+                    const I = comptime x_n.rows * x_n.cols;
+                    comptime {
+                        if (w_n.rows % 4 != 0) @compileError("lstm: W rows must be 4*H (i,o,f,c gate stack)");
+                        if (w_n.cols != I) @compileError("lstm: W (4H, I) input width must match the activation width");
+                        if (node.rows * node.cols != 2 * H) @compileError("lstm: output slot must be 2*H ([h_next ‖ c_next])");
+                    }
+                    // W and R always share a blob (the lowerer keeps them coherent),
+                    // so one comptime dtype choice driven by W's op serves both.
+                    if (w_n.op == .cst_f32) {
+                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
+                        const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
+                        const res = la.lstm_cell(H, I, f32, x, w32, r32, b, h_prev, c_prev);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    } else {
+                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                        const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                        const res = la.lstm_cell(H, I, f64, x, w, r, b, h_prev, c_prev);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    }
+                },
+                .gru => {
+                    const x = node_input(g.nodes[0..], node, &workspace);
+                    const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
+                    const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
+                    const w_n = g.nodes[node.inputs[1]];
+                    const r_n = g.nodes[node.inputs[2]];
+                    const x_n = g.nodes[node.inputs[0]];
+                    const H = comptime w_n.rows / 3;
+                    const I = comptime x_n.rows * x_n.cols;
+                    const lbr = comptime (node.aux % 2 == 1);
+                    comptime {
+                        if (w_n.rows % 3 != 0) @compileError("gru: W rows must be 3*H (z,r,h gate stack)");
+                        if (w_n.cols != I) @compileError("gru: W (3H, I) input width must match the activation width");
+                        if (node.rows * node.cols != H) @compileError("gru: output slot must be H");
+                    }
+                    if (w_n.op == .cst_f32) {
+                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
+                        const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
+                        const res = la.gru_cell(H, I, lbr, f32, x, w32, r32, b, h_prev);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    } else {
+                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                        const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                        const res = la.gru_cell(H, I, lbr, f64, x, w, r, b, h_prev);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    }
+                },
+                .rnn => {
+                    const x = node_input(g.nodes[0..], node, &workspace);
+                    const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
+                    const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
+                    const w_n = g.nodes[node.inputs[1]];
+                    const r_n = g.nodes[node.inputs[2]];
+                    const x_n = g.nodes[node.inputs[0]];
+                    const H = comptime w_n.rows;
+                    const I = comptime x_n.rows * x_n.cols;
+                    comptime {
+                        if (w_n.cols != I) @compileError("rnn: W (H, I) input width must match the activation width");
+                        if (node.rows * node.cols != H) @compileError("rnn: output slot must be H");
+                    }
+                    if (w_n.op == .cst_f32) {
+                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
+                        const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
+                        const res = la.rnn_cell(H, I, f32, x, w32, r32, b, h_prev);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    } else {
+                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                        const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                        const res = la.rnn_cell(H, I, f64, x, w, r, b, h_prev);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    }
+                },
+                // .attn — one fused bidirectional (encoder) multi-head attention
+                // block over a fixed token axis. Geometry, the operand gates and
+                // the output-slot gate all live in attnGeom, so this arm cannot
+                // run a block the graph did not declare. Operands are token-major
+                // (seq_len, heads*head_dim) — the layout a gemm(transB=true)
+                // projection produces — and the destination is this node's own
+                // workspace slot, so the kernel writes it in place and the arm
+                // copies nothing (the one linalg kernel with an out-parameter
+                // rather than a by-value return; see linalg.zig's header).
+                .attn => {
+                    const q = node_input(g.nodes[0..], node, &workspace);
+                    const k = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                    const v = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                    const A = comptime attnGeom(g, node);
+                    // `out.len == A.out_len` by construction: the slot is sized by
+                    // the node's own (gated) shape. Both are thin pointers, and
+                    // f64 alignment is already inside the workspace's.
+                    const dst: *[A.out_len]f64 = @ptrCast(out.ptr);
+                    la.attention(A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
+                },
+                // .concat — join operands along `node.aux` (0 = leading axis,
+                // 1 = trailing axis of a 2-D tensor) by copying into the output
+                // slot. Axis 0 is a flat append because row blocks are contiguous
+                // in row-major order; only axis 1 needs per-row offsets. Pure
+                // buffer movement, so — like `.stack` — it needs no linalg kernel.
+                .concat => {
+                    var off: usize = 0; // running flat offset (axis 0)
+                    comptime var col_off: usize = 0; // per-row column offset (axis 1)
+                    inline for (node.inputs) |inp| {
+                        const src = node_input_at(g.nodes[0..], inp, &workspace);
+                        const src_n = g.nodes[inp];
+                        if (node.aux == 0) {
+                            const n = src_n.rows * src_n.cols;
+                            for (0..n) |j| out[off + j] = src[j];
+                            off += n;
                         } else {
-                            const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                            const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                            const res = la.lstm_cell(H, I, f64, x, w, r, b, h_prev, c_prev);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        }
-                    },
-                    .gru => {
-                        const x = node_input(g.nodes[0..], node, &workspace);
-                        const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
-                        const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
-                        const w_n = g.nodes[node.inputs[1]];
-                        const r_n = g.nodes[node.inputs[2]];
-                        const x_n = g.nodes[node.inputs[0]];
-                        const H = comptime w_n.rows / 3;
-                        const I = comptime x_n.rows * x_n.cols;
-                        const lbr = comptime (node.aux % 2 == 1);
-                        comptime {
-                            if (w_n.rows % 3 != 0) @compileError("gru: W rows must be 3*H (z,r,h gate stack)");
-                            if (w_n.cols != I) @compileError("gru: W (3H, I) input width must match the activation width");
-                            if (node.rows * node.cols != H) @compileError("gru: output slot must be H");
-                        }
-                        if (w_n.op == .cst_f32) {
-                            const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                            const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                            const res = la.gru_cell(H, I, lbr, f32, x, w32, r32, b, h_prev);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        } else {
-                            const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                            const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                            const res = la.gru_cell(H, I, lbr, f64, x, w, r, b, h_prev);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        }
-                    },
-                    .rnn => {
-                        const x = node_input(g.nodes[0..], node, &workspace);
-                        const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
-                        const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
-                        const w_n = g.nodes[node.inputs[1]];
-                        const r_n = g.nodes[node.inputs[2]];
-                        const x_n = g.nodes[node.inputs[0]];
-                        const H = comptime w_n.rows;
-                        const I = comptime x_n.rows * x_n.cols;
-                        comptime {
-                            if (w_n.cols != I) @compileError("rnn: W (H, I) input width must match the activation width");
-                            if (node.rows * node.cols != H) @compileError("rnn: output slot must be H");
-                        }
-                        if (w_n.op == .cst_f32) {
-                            const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                            const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                            const res = la.rnn_cell(H, I, f32, x, w32, r32, b, h_prev);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        } else {
-                            const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                            const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                            const res = la.rnn_cell(H, I, f64, x, w, r, b, h_prev);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        }
-                    },
-                    // .attn — one fused bidirectional (encoder) multi-head attention
-                    // block over a fixed token axis. Geometry, the operand gates and
-                    // the output-slot gate all live in attnGeom, so this arm cannot
-                    // run a block the graph did not declare. Operands are token-major
-                    // (seq_len, heads*head_dim) — the layout a gemm(transB=true)
-                    // projection produces — and the destination is this node's own
-                    // workspace slot, so the kernel writes it in place and the arm
-                    // copies nothing (the one linalg kernel with an out-parameter
-                    // rather than a by-value return; see linalg.zig's header).
-                    .attn => {
-                        const q = node_input(g.nodes[0..], node, &workspace);
-                        const k = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const v = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const A = comptime attnGeom(g, node);
-                        // `out.len == A.out_len` by construction: the slot is sized by
-                        // the node's own (gated) shape. Both are thin pointers, and
-                        // f64 alignment is already inside the workspace's.
-                        const dst: *[A.out_len]f64 = @ptrCast(out.ptr);
-                        la.attention(A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
-                    },
-                    // .concat — join operands along `node.aux` (0 = leading axis,
-                    // 1 = trailing axis of a 2-D tensor) by copying into the output
-                    // slot. Axis 0 is a flat append because row blocks are contiguous
-                    // in row-major order; only axis 1 needs per-row offsets. Pure
-                    // buffer movement, so — like `.stack` — it needs no linalg kernel.
-                    .concat => {
-                        var off: usize = 0; // running flat offset (axis 0)
-                        comptime var col_off: usize = 0; // per-row column offset (axis 1)
-                        inline for (node.inputs) |inp| {
-                            const src = node_input_at(g.nodes[0..], inp, &workspace);
-                            const src_n = g.nodes[inp];
-                            if (node.aux == 0) {
-                                const n = src_n.rows * src_n.cols;
-                                for (0..n) |j| out[off + j] = src[j];
-                                off += n;
-                            } else {
-                                const cols = if (src_n.vec) 1 else src_n.cols;
-                                const rows = if (node.vec) 1 else node.rows;
-                                for (0..rows) |r| {
-                                    for (0..cols) |j| out[r * node.cols + col_off + j] = src[r * cols + j];
-                                }
-                                col_off += cols;
+                            const cols = if (src_n.vec) 1 else src_n.cols;
+                            const rows = if (node.vec) 1 else node.rows;
+                            for (0..rows) |r| {
+                                for (0..cols) |j| out[r * node.cols + col_off + j] = src[r * cols + j];
                             }
+                            col_off += cols;
                         }
-                    },
-                    // .gather — index-select along `node.aux` (ONNX Gather). The index
-                    // operand is a flat f64 buffer the kernel converts per element;
-                    // negatives count from the end. Which kernel depends on the source
-                    // rank: a `vec` source is a 1-D select, otherwise whole rows
-                    // (axis 0) or whole columns (axis 1) move.
-                    .gather => {
-                        const x = node_input(g.nodes[0..], node, &workspace);
-                        const idx = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const x_n = g.nodes[node.inputs[0]];
-                        const idx_n = g.nodes[node.inputs[1]];
-                        const n_idx = comptime idx_n.rows * idx_n.cols;
-                        comptime {
-                            if (node.aux == 1 and x_n.vec) @compileError("gather axis=1 needs a 2-D operand");
-                            const want = if (node.aux == 1)
-                                x_n.rows * n_idx
-                            else if (x_n.vec)
-                                n_idx
-                            else
-                                n_idx * x_n.cols;
-                            if (node.rows * node.cols != want) @compileError("gather: output slot size mismatch");
+                    }
+                },
+                // .gather — index-select along `node.aux` (ONNX Gather). The index
+                // operand is a flat f64 buffer the kernel converts per element;
+                // negatives count from the end. Which kernel depends on the source
+                // rank: a `vec` source is a 1-D select, otherwise whole rows
+                // (axis 0) or whole columns (axis 1) move.
+                .gather => {
+                    const x = node_input(g.nodes[0..], node, &workspace);
+                    const idx = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
+                    const x_n = g.nodes[node.inputs[0]];
+                    const idx_n = g.nodes[node.inputs[1]];
+                    const n_idx = comptime idx_n.rows * idx_n.cols;
+                    comptime {
+                        if (node.aux == 1 and x_n.vec) @compileError("gather axis=1 needs a 2-D operand");
+                        const want = if (node.aux == 1)
+                            x_n.rows * n_idx
+                        else if (x_n.vec)
+                            n_idx
+                        else
+                            n_idx * x_n.cols;
+                        if (node.rows * node.cols != want) @compileError("gather: output slot size mismatch");
+                    }
+                    if (node.aux == 0 and x_n.vec) {
+                        const res = la.gather_index(n_idx, x_n.rows, x, idx);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    } else if (node.aux == 0) {
+                        const res = la.gather_rows(n_idx, x_n.cols, x_n.rows, x, idx);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    } else {
+                        const res = la.gather_cols(x_n.rows, n_idx, x_n.cols, x, idx);
+                        for (0..node.rows * node.cols) |j| out[j] = res[j];
+                    }
+                },
+                // .solve_qp — the convergence-iterative MPC op. The problem data
+                // (P, A, l, u) and the pre-factorized KKT matrix are baked into the
+                // statically-allocated `solver` global by the codegen C
+                // (runtime/codegen/emosqp/). Only the linear cost q changes per
+                // tick: it is read from the node's input slot and written in via
+                // osqp_update_data_vec, then the full solution lands in this
+                // node's output slot (u[:m] is sliced out by a downstream op).
+                // The node's output size must match the baked problem's n_vars —
+                // enforced here at compile time, so a graph lowered against the
+                // wrong bake refuses to build instead of silently linking a
+                // shape-mismatched solver.
+                .solve_qp => {
+                    comptime {
+                        if (node.rows * node.cols != sm.n_vars) {
+                            @compileError("graph solve_qp node output size (" ++
+                                std.fmt.comptimePrint("{d}", .{node.rows * node.cols}) ++
+                                ") does not match baked solver n_vars (" ++
+                                std.fmt.comptimePrint("{d}", .{sm.n_vars}) ++
+                                ") — rebuild with the matching -Dsolver_dir");
                         }
-                        if (node.aux == 0 and x_n.vec) {
-                            const res = la.gather_index(n_idx, x_n.rows, x, idx);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        } else if (node.aux == 0) {
-                            const res = la.gather_rows(n_idx, x_n.cols, x_n.rows, x, idx);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        } else {
-                            const res = la.gather_cols(x_n.rows, n_idx, x_n.cols, x, idx);
-                            for (0..node.rows * node.cols) |j| out[j] = res[j];
-                        }
-                    },
-                    // .solve_qp — the convergence-iterative MPC op. The problem data
-                    // (P, A, l, u) and the pre-factorized KKT matrix are baked into the
-                    // statically-allocated `solver` global by the codegen C
-                    // (runtime/codegen/emosqp/). Only the linear cost q changes per
-                    // tick: it is read from the node's input slot and written in via
-                    // osqp_update_data_vec, then the full solution lands in this
-                    // node's output slot (u[:m] is sliced out by a downstream op).
-                    // The node's output size must match the baked problem's n_vars —
-                    // enforced here at compile time, so a graph lowered against the
-                    // wrong bake refuses to build instead of silently linking a
-                    // shape-mismatched solver.
-                    .solve_qp => {
-                        comptime {
-                            if (node.rows * node.cols != sm.n_vars) {
-                                @compileError("graph solve_qp node output size (" ++
-                                    std.fmt.comptimePrint("{d}", .{node.rows * node.cols}) ++
-                                    ") does not match baked solver n_vars (" ++
-                                    std.fmt.comptimePrint("{d}", .{sm.n_vars}) ++
-                                    ") — rebuild with the matching -Dsolver_dir");
-                            }
-                        }
-                        // The cost is read through the ordinary operand path, so it may
-                        // be a baked constant in the embedded sidecar, whose bytes carry
-                        // no alignment guarantee (see linalg.zig's header) — while OSQP's
-                        // C entry takes a default-aligned pointer. Staging it here, where
-                        // n_vars is already comptime-known, keeps that requirement inside
-                        // qp.zig's `[]const f64` signature: one n_vars copy per tick.
-                        const q_vec = node_input(g.nodes[0..], node, &workspace);
-                        var q_local: [sm.n_vars]f64 = undefined;
-                        for (&q_local, q_vec) |*dst, v| dst.* = v;
-                        qp.solve_qp(&q_local, out);
-                    },
-                }
+                    }
+                    // The cost is read through the ordinary operand path, so it may
+                    // be a baked constant in the embedded sidecar, whose bytes carry
+                    // no alignment guarantee (see linalg.zig's header) — while OSQP's
+                    // C entry takes a default-aligned pointer. Staging it here, where
+                    // n_vars is already comptime-known, keeps that requirement inside
+                    // qp.zig's `[]const f64` signature: one n_vars copy per tick.
+                    const q_vec = node_input(g.nodes[0..], node, &workspace);
+                    var q_local: [sm.n_vars]f64 = undefined;
+                    for (&q_local, q_vec) |*dst, v| dst.* = v;
+                    qp.solve_qp(&q_local, out);
+                },
             }
         }
 

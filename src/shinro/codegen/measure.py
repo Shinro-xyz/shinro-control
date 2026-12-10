@@ -136,6 +136,8 @@ def graph_metrics(cg: ComposedGraph, workdir: pathlib.Path) -> dict:
         "nodes_total": manifest["nodes_total"],
         "buf_len_f64": manifest["buf_len"],
         "buf_bytes": manifest["buf_bytes"],
+        "max_live_bytes": manifest["max_live_bytes"],
+        "workspace_reuse_ratio": manifest["workspace_reuse_ratio"],
         "const_blob_bytes": manifest["const_blob_bytes"],
         "clip_blob_bytes": manifest["clip_blob_bytes"],
         "input_bytes": manifest["input_bytes"],
@@ -211,6 +213,7 @@ def _row(entry: dict) -> str:
     return (
         f"{entry['label']:24s} {g['nodes_total']:6d}"
         f" {g['input_bytes'] / 1024:9.1f} {g['buf_bytes'] / 1024:9.1f}"
+        f" {g['workspace_reuse_ratio']:8.2f}x"
         f" {so:>9s} {secs:>10s}"
     )
 
@@ -218,8 +221,8 @@ def _row(entry: dict) -> str:
 def _header(optimize: str, build: bool) -> str:
     mode = optimize if build else "static only (no build)"
     return (
-        f"{'config':24s} {'nodes':>6s} {'in KiB':>9s} {'VM KiB':>9s} {'so KiB':>9s} {'compile s':>10s}"
-        f"   [{mode}]"
+        f"{'config':24s} {'nodes':>6s} {'in KiB':>9s} {'VM KiB':>9s} {'vs bound':>9s}"
+        f" {'so KiB':>9s} {'compile s':>10s}   [{mode}]"
     )
 
 

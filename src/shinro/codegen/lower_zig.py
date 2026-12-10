@@ -57,6 +57,12 @@ import os
 import numpy as np
 
 from shinro.codegen import vm_schema
+from shinro.codegen.allocate import (
+    LiveIntervals,
+    allocate_cumulative,
+    allocate_workspace,
+    compute_live_intervals,
+)
 from shinro.codegen.compose import ComposedGraph
 from shinro.codegen.ops import OP_HANDLERS
 from shinro.codegen.optimize import canonicalize, fold_constants
@@ -80,6 +86,7 @@ def lower_zig(
     provenance: dict | None = None,
     *,
     fold: bool = True,
+    reuse: bool = True,
 ) -> None:
     """Serialize a composed graph into a Zig data table at ``out_path``.
 
@@ -98,6 +105,14 @@ def lower_zig(
     and :func:`shinro.codegen.optimize.canonicalize` first, so the emitted table
     and manifest describe the optimised graph while ``interpret(cg)`` — the
     oracle — still runs on the original. Both passes are bit-exact.
+
+    ``reuse`` (default on) selects the workspace allocation scheme. With reuse,
+    :func:`shinro.codegen.allocate.allocate_workspace` assigns slots by live
+    interval so a node's buffer can be shared once its last consumer has run;
+    with ``reuse=False`` the historical cumulative layout is emitted instead
+    (one slot per node, never freed). The node table is byte-identical either
+    way — only ``buf_len`` and ``offsets`` differ — so the two schemes can be
+    built and diffed against each other as a differential test.
     """
     if fold:
         cg = canonicalize(fold_constants(cg))
@@ -126,18 +141,15 @@ def lower_zig(
             + " — declare vm=VmOp(...) in @register_op"
         )
 
-    # --- buffer layout: each node owns a slot sized by its shape ---
-    offsets: list[int] = []
-    total = 0
-    for n in g.nodes:
-        offsets.append(total)
-        # Const nodes are read from the baked blob, never the workspace, so they
-        # own no slot: not advancing keeps buf_len to the real working set (a
-        # policy's weights were ~99% of it). The const offsets are left in the
-        # table for indexing uniformity but are never sliced.
-        if n.op != "const":
-            total += _size(n.shape)
-    buf_len = total
+    # --- buffer layout: slot reuse by live interval (issue #35) ---
+    # Liveness is computed on the *optimized* graph (after fold + DCE above), so
+    # dead nodes hold no slot. ``reuse=False`` keeps the historical cumulative
+    # layout for the differential test; the node table is identical either way.
+    live = compute_live_intervals(g)
+    if reuse:
+        offsets, buf_len = allocate_workspace(g, live)
+    else:
+        offsets, buf_len = allocate_cumulative(g)
 
     # --- input port packing (cg.inputs order) ---
     input_offsets: dict[str, int] = {}
@@ -300,7 +312,9 @@ def lower_zig(
     with open(out_path, "w") as f:
         f.write("\n".join(lines) + "\n")
 
-    manifest = _graph_manifest(cg, buf_len, len(const_blob), len(const_blob_f32), offsets, encodings, input_offsets)
+    manifest = _graph_manifest(
+        cg, buf_len, len(const_blob), len(const_blob_f32), offsets, encodings, input_offsets, live
+    )
     if provenance:
         manifest["provenance"] = provenance
     manifest_path = os.path.splitext(out_path)[0] + "_manifest.json"
@@ -369,20 +383,36 @@ def _encode_node(
     vm_name = spec.vm_name or node.op
 
     if spec.array_attrs:
-        # Array attrs (only clip's lo/hi) broadcast to the output shape; the
-        # node's aux is the flat offset into the (identically-sized) tables.
+        # Array attrs (only clip's lo/hi). A scalar bound — the common case by far
+        # (ReLU6 is 0.0/6.0) — is stored ONCE per node and broadcast by the VM;
+        # only a genuinely non-scalar bound is expanded to the output shape. Aux
+        # packs `((table_index << 1) | scalar)` below any flag bits.
+        #
+        # Expanding a scalar instead costs one f64 literal per output element:
+        # mobilenetv2's 35 Clip nodes came to 12.2M values per bound, i.e. a
+        # 93 MiB clip_blob and a 186 MiB graph_data.zig whose longest line was
+        # 134 MB — large enough to thrash tree-sitter and zls on open. The values
+        # were identical; only the storage was pathological.
+        raw0 = np.asarray(node.attrs[spec.array_attrs[0]], dtype=np.float64)
+        scalar = raw0.size == 1 and all(
+            np.asarray(node.attrs[a], dtype=np.float64).size == 1 for a in spec.array_attrs
+        )
         idx = len(tables.setdefault(f"{node.op}_{spec.array_attrs[0]}", []))
         for attr in spec.array_attrs:
             raw = np.asarray(node.attrs[attr], dtype=np.float64)
-            try:
-                vals = np.broadcast_to(raw, node.shape).ravel()
-            except ValueError as exc:
-                raise ValueError(
-                    f"{node.op} node {i}: {attr!r} bound shape {raw.shape} cannot "
-                    f"broadcast against shape {node.shape}"
-                ) from exc
+            if scalar:
+                vals = raw.ravel()
+            else:
+                try:
+                    vals = np.broadcast_to(raw, node.shape).ravel()
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{node.op} node {i}: {attr!r} bound shape {raw.shape} cannot "
+                        f"broadcast against shape {node.shape}"
+                    ) from exc
             tables.setdefault(f"{node.op}_{attr}", []).extend(vals.tolist())
-        return vm_name, (idx << len(spec.flags)) | _flag_bits(node, spec)
+        packed = (idx << 1) | (1 if scalar else 0)
+        return vm_name, (packed << len(spec.flags)) | _flag_bits(node, spec)
 
     if spec.attrs:
         idx = len(tables.setdefault(f"{node.op}_{spec.attrs[0].name}", []))
@@ -448,6 +478,7 @@ def _graph_manifest(
     offsets: list[int],
     encodings: list[tuple[str, int]],
     input_offsets: dict[str, int],
+    live: LiveIntervals,
 ) -> dict:
     """Build the deterministic graph manifest for a composed graph.
 
@@ -468,6 +499,7 @@ def _graph_manifest(
         encodings: Per-node ``(vm_op, aux)`` pairs from :func:`_encode_node`.
         input_offsets: Maps input port name → offset into the packed input
             buffer.
+        live: The graph's live intervals, for the workspace lower-bound report.
 
     Returns:
         A JSON-serializable dict (keys sorted for stable output).
@@ -515,13 +547,33 @@ def _graph_manifest(
     output_bytes = sum(_output_size(g, n) for n in cg.outputs) * _FLOAT_BYTES
     state_bytes = sum(_output_size(g, n) for n in cg.state_outputs) * _FLOAT_BYTES
     # clip_blob_len counts one bound's elements (lo == hi in length); the VM
-    # bakes both, so the byte figure doubles it.
-    clip_blob_len = sum(_size(n.shape) for n in g.nodes if n.op == "clip")
+    # bakes both, so the byte figure doubles it. A scalar bound occupies a single
+    # slot for the whole node (see _encode_node), so it counts 1 rather than the
+    # node's element count.
+    clip_blob_len = 0
+    for n in g.nodes:
+        if n.op != "clip":
+            continue
+        if all(np.asarray(n.attrs[a], dtype=np.float64).size == 1 for a in ("lo", "hi")):
+            clip_blob_len += 1
+        else:
+            clip_blob_len += _size(n.shape)
 
     return {
         "float_type": "f64",
         "buf_len": buf_len,
         "buf_bytes": buf_len * _FLOAT_BYTES,
+        # The allocation audit (issue #35): ``max_live_bytes`` is the widest live
+        # cross-section — the provable lower bound for any workspace — and
+        # ``buf_bytes / max_live_bytes`` is how far this layout sits above it.
+        # Reported for both allocation schemes, so a cumulative build shows a
+        # ratio > 1 while a reuse build lands at 1.0 (equal-sized buffers) or
+        # just above it. Zero for a graph with no workspace-hungry nodes.
+        "max_live_len": live.max_live_elements,
+        "max_live_bytes": live.max_live_bytes,
+        "workspace_reuse_ratio": (
+            round(buf_len * _FLOAT_BYTES / live.max_live_bytes, 6) if live.max_live_bytes else 0.0
+        ),
         "const_blob_len": const_blob_len,
         "const_blob_bytes": const_blob_len * _FLOAT_BYTES,
         "const_blob_f32_len": const_blob_f32_len,
