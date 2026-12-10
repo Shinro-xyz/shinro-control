@@ -234,6 +234,21 @@ def policy_only(spec: dict) -> ComposedGraph:
             f"{spec['scenario_path']}: a policy-only scenario needs the controller's model_path "
             f"(artifact_dir is the *result* of this compile, not an input)"
         )
+    spec["policy_model_path"] = model_path
+    ports_cfg = ctrl.get("ports", {})
+    if not isinstance(ports_cfg, dict):
+        raise ValueError(f"{spec['scenario_path']}: the controller's [ports] must be a table, got {type(ports_cfg).__name__}")
+    if ports_cfg.get("mode") == "graph":
+        # The graph is the interface: its own inputs and outputs are the ports,
+        # so a declared width would be a second source of truth that nothing
+        # enforces, and the policy seam would be config nobody reads.
+        for key in ("n_x", "n_u"):
+            if spec["compile"].get(key) is not None:
+                raise ValueError(
+                    f"{spec['scenario_path']}: ports.mode='graph' takes the port widths from the graph itself — "
+                    f"drop [compile] {key}"
+                )
+        return import_onnx_policy(model_path, ports_cfg=ports_cfg)
     action_cfg = {
         "action_space": ctrl.get("action_space", "continuous"),
         "deterministic": ctrl.get("deterministic", True),
@@ -243,13 +258,13 @@ def policy_only(spec: dict) -> ComposedGraph:
     for key in ("action_clip_low", "action_clip_high"):
         if key in ctrl:
             action_cfg[key] = ctrl[key]
-    spec["policy_model_path"] = model_path
     return import_onnx_policy(
         model_path,
         n_x=spec["compile"]["n_x"],
         obs_cfg=ctrl.get("observation", {}),
         action_cfg=action_cfg,
         output_name=ctrl.get("output_name"),
+        ports_cfg=ports_cfg,
     )
 
 

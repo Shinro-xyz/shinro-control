@@ -184,6 +184,15 @@ codegen, the lowering, an estimator, or the measurement path.
      away. `q_num_heads` is only required for the 3-D operand form; a 4-D operand
      names the head count on axis 1.
 
+   The **port contract** has two modes. `policy` (default) keeps the seam
+   described above: one observation in, one action out, ports `state` /
+   `u` (+ `epsilon`). `ports.mode = "graph"` drops that seam and makes the ONNX
+   graph itself the interface — every graph input becomes an input port, every
+   declared output an output port (or the `ports.outputs` subset), both named
+   after the ONNX tensor and flat, with no encoder, action space or noise port.
+   That is the seam for a module that is not a policy, and graph mode *refuses*
+   observation/action config instead of ignoring it.
+
    Refused by name: `is_causal=1`, an `attn_mask` operand,
    `past_key`/`past_value`, the sliding windows, `softcap`, GQA/MQA. What this
    does *not* buy: an export **decomposed** into MatMul/Softmax/Transpose

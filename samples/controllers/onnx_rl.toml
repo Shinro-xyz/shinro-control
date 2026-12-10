@@ -47,3 +47,24 @@ normalize = false                      # apply (x - mean) / std before the model
 # obs_std = [1.0, 1.0, 1.0]
 # clip = [-1.0, 1.0]                   # observation clipping
 # add_batch_dim = true                 # legacy: the compiled path treats the batch as 1 implicitly
+
+# ── port contract ─────────────────────────────────────────────────────────
+# By default the importer treats the model as a *policy*: one observation in and
+# one action out, with the [observation] encoder and the action space above baked
+# into the graph. Ports are named `state` and `u`, plus `epsilon` when the action
+# space samples.
+#
+# `mode = "graph"` drops that seam and makes the ONNX graph itself the interface:
+# every graph input becomes an input port and every declared output an output
+# port, both named after the ONNX tensor and carrying a flat f64 vector (a 2-D
+# value is flattened row-major). That is the seam for a module that is not a
+# policy — a transformer block, a world model, an encoder/decoder pair.
+#
+# In graph mode the observation encoder and the action keys have no meaning, so
+# they are refused rather than ignored: omit [observation] and the action_*
+# fields, and let the scenario declare no [compile] n_x / n_u (the graph carries
+# the widths).
+#
+# [ports]
+# mode = "graph"                       # policy | graph
+# outputs = ["features", "value"]      # default: every declared output
