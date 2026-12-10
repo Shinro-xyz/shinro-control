@@ -99,8 +99,25 @@ fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []align(1) const f64, 
 ///     The flat `m*n` row-major result.
 pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const f64, b: []align(1) const f64) [m * n]f64 {
     var out: [m * n]f64 = undefined;
-    for (0..m) |i| rowMatVec(k, n, a[i * k ..][0..k], b, out[i * n ..][0..n]);
+    matmulInto(&out, m, k, n, a, b);
     return out;
+}
+
+/// [`matmul`] writing into caller-owned `dst` instead of returning a value.
+///
+/// The by-value form costs the *caller* `m*n*8` bytes of stack: a fixed-size
+/// array is returned through a hidden pointer (the C `sret` convention), so the
+/// caller reserves the full result and then copies it wherever it actually
+/// wanted it — a whole activation of stack plus a second pass over the data.
+/// The VM's `.matmul` arm already owns a workspace slot (`out`, at the node's
+/// live-interval offset), so it calls this and pays neither.
+///
+/// `dst` may not alias `a` or `b`. That holds without any per-op knowledge: the
+/// live-interval allocator shares bytes only between buffers whose intervals are
+/// disjoint, and a node's inputs are live *at* the node, so its output slot can
+/// never overlap them.
+pub fn matmulInto(dst: []f64, comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const f64, b: []align(1) const f64) void {
+    for (0..m) |i| rowMatVec(k, n, a[i * k ..][0..k], b, dst[i * n ..][0..n]);
 }
 
 /// Matrix-vector multiply: (m, k) @ (k,) -> (m,), flat output.
@@ -124,8 +141,13 @@ pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []alig
 /// `SIMD_MIN_K`.
 pub fn matvec(comptime m: usize, comptime k: usize, comptime TB: type, a: []align(1) const TB, v: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
-    for (0..m) |i| out[i] = dot(k, TB, v, a[i * k ..][0..k]);
+    matvecInto(&out, m, k, TB, a, v);
     return out;
+}
+
+/// [`matvec`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime TB: type, a: []align(1) const TB, v: []align(1) const f64) void {
+    for (0..m) |i| dst[i] = dot(k, TB, v, a[i * k ..][0..k]);
 }
 
 /// Vector-matrix multiply: (k,) @ (k, n) -> (n,), flat output.
@@ -147,8 +169,13 @@ pub fn matvec(comptime m: usize, comptime k: usize, comptime TB: type, a: []alig
 /// `rowMatVec` sweep (`n` is the vectorized axis).
 pub fn vecmat(comptime k: usize, comptime n: usize, v: []align(1) const f64, b: []align(1) const f64) [n]f64 {
     var out: [n]f64 = undefined;
-    rowMatVec(k, n, v, b, &out);
+    vecmatInto(&out, k, n, v, b);
     return out;
+}
+
+/// [`vecmat`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn vecmatInto(dst: []f64, comptime k: usize, comptime n: usize, v: []align(1) const f64, b: []align(1) const f64) void {
+    rowMatVec(k, n, v, b, dst);
 }
 
 /// Gauss-Jordan inverse with partial pivoting, flat output.
@@ -427,6 +454,27 @@ pub fn gemm (
      comptime c_len:usize
  ) [m*n]f64 {
      var out: [m*n]f64 = undefined;
+     gemmInto(&out, m, k, n, alpha, beta, transB, TB, a, b, c, c_len);
+     return out;
+ }
+
+/// [`gemm`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+///
+/// The `transB`/non-`transB` split is untouched, and the bias still broadcasts
+/// by `c_len` (1 = scalar, `n` = row, else `(m, n)`). `dst` may not alias
+/// `a`/`b`/`c`; the live-interval allocator guarantees it does not (all three
+/// are inputs of this node, hence live at it). Note `conv.zig`'s `apply` still
+/// calls the by-value `gemm`, because its destination layout is channel-major —
+/// that is the separate `forwardInto`/`applyInto` change.
+pub fn gemmInto (
+     dst: []f64,
+     comptime m: usize,comptime k: usize,comptime n: usize,comptime alpha:f64,comptime beta:f64,comptime transB: bool,
+     comptime TB: type,
+     a:[]align(1) const f64,
+     b:[]align(1) const TB,
+     c:[]align(1) const f64,
+     comptime c_len:usize
+ ) void {
      for (0..m) |i| {
          for (0..n) |j| {
              const s: f64 = if (transB)
@@ -440,10 +488,9 @@ pub fn gemm (
                  break :blk t;
              };
              const cj= if (c_len==1) c[0] else if (c_len==n) c[j] else c[i*n+j];
-             out[i*n+j]= alpha*s+beta*cj;
+             dst[i*n+j]= alpha*s+beta*cj;
          }
      }
-     return out;
  }
 
 /// Elementwise logistic sigmoid, ``f(x) = 1 / (1 + exp(-x))``.

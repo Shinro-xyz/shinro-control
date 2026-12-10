@@ -433,18 +433,22 @@ pub fn Vm(comptime Ctx: type) type {
                     const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
                     const left = g.nodes[node.inputs[0]];
                     const right = g.nodes[node.inputs[1]];
+                    // Write into this node's workspace slot directly (the *Into
+                    // kernels). The by-value forms return a fixed-size array,
+                    // which the caller reserves on the stack and then copies
+                    // here — a whole activation of stack plus a second pass over
+                    // it. `out` cannot alias `a`/`b`: both are inputs of this
+                    // node, so the live-interval allocator never reuses their
+                    // slots for it.
                     if (left.vec) {
                         // vecmat: (k,) @ (k, n) -> (n,) — a genuinely 1-D left operand
-                        const r = la.vecmat(left.rows, node.rows, a, b);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        la.vecmatInto(out, left.rows, node.rows, a, b);
                     } else if (right.vec) {
                         // matvec: (m, k) @ (k,) -> (m,)
-                        const r = la.matvec(node.rows, right.rows, f64, a, b);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        la.matvecInto(out, node.rows, right.rows, f64, a, b);
                     } else {
                         // matmul: (m, k) @ (k, n) -> (m, n); also covers (m,1)@(1,n) (k=1)
-                        const r = la.matmul(node.rows, left.cols, node.cols, a, b);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        la.matmulInto(out, node.rows, left.cols, node.cols, a, b);
                     }
                 },
                 .add => ew2(g.nodes[0..], node, i, &workspace, .add),
@@ -737,12 +741,10 @@ pub fn Vm(comptime Ctx: type) type {
                     // the result is unchanged while the weight bytes are halved.
                     if (b_n.op == .cst_f32) {
                         const b32 = g.const_blob_f32[b_n.aux..][0 .. b_n.rows * b_n.cols];
-                        const r = la.gemm(m, k, n, alpha, beta, rb, f32, a, b32, c, clen);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        la.gemmInto(out, m, k, n, alpha, beta, rb, f32, a, b32, c, clen);
                     } else {
                         const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const r = la.gemm(m, k, n, alpha, beta, rb, f64, a, b, c, clen);
-                        for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        la.gemmInto(out, m, k, n, alpha, beta, rb, f64, a, b, c, clen);
                     }
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
