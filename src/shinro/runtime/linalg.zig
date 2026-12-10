@@ -19,14 +19,36 @@
 // unchanged, and on x86-64/ARM64 the emitted elementwise loads are identical.
 // 
 //
-// Every kernel here returns its result by value (a fixed-size array) with one
-// exception: `attention` writes into a caller-provided `*[n]f64` destination,
-// because that destination *is* the node's output slot — returning an encoder
-// block's output by value would double the peak and add a full copy (2 MB at
-// 512 tokens x 8 heads x 64 dims). Kernels that instead need memory the graph
-// must size globally (conv's im2col window matrix) or a windowed geometry
-// vocabulary (pool) live in their own modules; see runtime/conv.zig and
-// runtime/pool.zig for that boundary.
+// Two calling conventions, chosen by the size of the value being returned.
+//
+// The by-value form returns a fixed-size array. It is the default, and it is
+// alias-safe by construction: a value that did not exist before cannot overlap
+// an input. Zig lowers it with the C `sret` convention, so the *caller* reserves
+// the result on the stack — free enough for the small, short-lived intermediates
+// the composite kernels produce (`lstm_cell`'s `O(H)` gate vectors, or
+// `matrix_power`'s intermediate, which has to be a separate value anyway because
+// it passes its own result back in as an operand).
+//
+// The `*Into` form (`matmulInto`, `matvecInto`, `vecmatInto`, `gemmInto`) writes
+// into a caller-owned slice and returns nothing. Use it when the destination
+// already exists and is activation-sized — i.e. the VM arms, where `out` *is* the
+// node's live-interval slot in the container-scope workspace. Returning by value
+// there reserves a second copy on the stack and adds a pass over it; at roughly
+// 1.2M doubles that is a whole activation, and it is what overflowed an 8 MiB
+// stack on aarch64. The caller takes on the no-alias obligation, and for VM nodes
+// it is discharged globally rather than per op: the live-interval allocator
+// shares bytes only between disjoint intervals, and a node's inputs are live at
+// the node, so its output slot can never overlap them.
+//
+// This mirrors the convention of the libraries whose semantics these kernels
+// mirror: `np.matmul(a, b, out=None)` and `torch.matmul(a, b, *, out=None)` keep
+// the value form as the default and make the destination opt-in.
+//
+// `attention` takes its destination as a `*[n]f64` for the same reason as the
+// `*Into` family (an encoder block's output is 2 MB at 512 tokens x 8 heads x 64
+// dims). Kernels that instead need memory the graph must size globally (conv's
+// im2col window matrix) or a windowed geometry vocabulary (pool) live in their
+// own modules; see runtime/conv.zig and runtime/pool.zig for that boundary.
 
 const std= @import("std");
 
@@ -414,7 +436,7 @@ pub fn onehot (comptime depth: usize, idx:usize) [depth]f64{
 /// An f32 weight is widened to f64 **per vector lane** (one `@floatCast` per
 /// `SIMD_VL` elements, not per element), so the accumulation stays f64 and the
 /// result is identical to the f64 path while the weight bytes are halved.
-fn dot(comptime len: usize, comptime TB: type, a: []align(1) const f64, b: []align(1) const TB) f64 {
+pub fn dot(comptime len: usize, comptime TB: type, a: []align(1) const f64, b: []align(1) const TB) f64 {
     if (len < SIMD_MIN_K or SIMD_VL <= 1) {
         var s: f64 = 0.0;
         for (0..len) |p| s += a[p] * @as(f64, @floatCast(b[p]));
