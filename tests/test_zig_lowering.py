@@ -37,14 +37,14 @@ from shinro.controllers.smc import SlidingModeController
 from shinro.factories.controller_factory import ControllerFactory
 from shinro.factories.estimator_factory import EstimatorFactory
 from shinro.utils.array_backend import NumpyBackend
-from shinro.verification.oracle import input_shape, output_split, pack_arrays, run_oracle, state_slices, step_so
+from shinro.verification.oracle import input_shape, output_split, pack_arrays, random_inputs, run_oracle, state_slices, step_so
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = REPO_ROOT / "src/shinro/runtime"
 BUILD = REPO_ROOT / "build"
 
 
-def _build_so(composed, build_dir, graph_path=None, solver_dir=None, provenance=None):
+def _build_so(composed, build_dir, graph_path=None, solver_dir=None, provenance=None, reuse=None):
     """Lower a composed graph, compile the comptime VM, and load libbase.so.
 
     Each call lowers ``composed`` to ``src/shinro/runtime/graph_data.zig`` (or
@@ -56,13 +56,22 @@ def _build_so(composed, build_dir, graph_path=None, solver_dir=None, provenance=
     a graph whose ``.solve_qp`` node has n_vars=45. Graphs without a
     ``.solve_qp`` node (LQR, PID, ...) are built solver-free. ``provenance``
     is forwarded to ``lower_zig`` (config hashes + tool versions recorded in
-    the manifest).
+    the manifest). ``reuse`` selects the workspace allocation scheme
+    (``True`` = live-interval reuse, ``False`` = legacy cumulative layout);
+    passing it requires an explicit ``graph_path`` so the shipped
+    ``graph_data.zig`` is never clobbered.
     """
     if shutil.which("zig") is None:
         pytest.skip("zig not on PATH; skipping Zig lowering oracle")
 
+    if reuse is not None and graph_path is None:
+        raise ValueError("reuse requires an explicit graph_path; refusing to clobber the shipped graph_data.zig")
+
     out_zig = graph_path or (RUNTIME / "graph_data.zig")
-    lower_zig(composed, str(out_zig), provenance=provenance)
+    if reuse is None:
+        lower_zig(composed, str(out_zig), provenance=provenance)
+    else:
+        lower_zig(composed, str(out_zig), provenance=provenance, reuse=reuse)
 
     cmd = [
         "zig",
@@ -2519,6 +2528,58 @@ def _parse_zig_nodes(text):
     return nodes
 
 
+def _assert_liveness_layout(g):
+    """Assert the workspace manifest encodes a correct live-interval layout.
+
+    ``g`` is the report's ``graph`` object. Checked independently of the
+    allocator (liveness is recomputed from the graph's own wiring): every
+    non-const slot lies inside ``buf_len``; two nodes live at the same point
+    never share a byte; and ``max_live_bytes`` equals the widest live
+    cross-section recomputed here.
+    """
+    from shinro.codegen.optimize import canonicalize, fold_constants
+
+    opt = canonicalize(fold_constants(build_base_graph()))
+    onodes = opt.graph.nodes
+    assert len(g["nodes"]) == len(onodes)
+
+    last_use = list(range(len(onodes)))
+    for j, node in enumerate(onodes):
+        for src in node.inputs:
+            if j > last_use[src]:
+                last_use[src] = j
+
+    sizes = [
+        (n["rows"] * n["cols"]) if n["op"] != "const" else 0 for n in g["nodes"]
+    ]
+    spans = [(n["offset"], n["offset"] + n["rows"] * n["cols"]) for n in g["nodes"]]
+    for i, n in enumerate(g["nodes"]):
+        if n["op"] == "const":
+            continue  # const data lives in the baked blob, never in the workspace
+        assert spans[i][0] >= 0, f"node {i}: negative offset {spans[i][0]}"
+        assert spans[i][1] <= g["buf_len"], f"node {i}: slot {spans[i]} escapes buf_len {g['buf_len']}"
+
+    for i in range(len(spans)):
+        if g["nodes"][i]["op"] == "const":
+            continue
+        a0, a1 = spans[i]
+        for j in range(i + 1, len(spans)):
+            if g["nodes"][j]["op"] == "const":
+                continue
+            if j > last_use[i]:
+                break  # node i is dead from j onwards; no later consumer overlaps it
+            b0, b1 = spans[j]
+            assert a1 <= b0 or b1 <= a0, f"nodes {i} and {j} overlap: [{a0}, {a1}) vs [{b0}, {b1})"
+
+    peak = 0
+    for k in range(len(onodes)):
+        cross = sum(sizes[i] for i in range(len(onodes)) if i <= k <= last_use[i])
+        peak = max(peak, cross)
+    assert g["max_live_bytes"] == peak * 8
+    assert g["buf_bytes"] >= g["max_live_bytes"]
+    assert g["buf_bytes"] == g["buf_len"] * 8
+
+
 class TestBuildManifest:
     """The build manifest (audit trail) describes what's inside the .so.
 
@@ -2574,14 +2635,7 @@ class TestBuildManifest:
         assert set(g["nodes"][0]) == {"i", "op", "vm_op", "inputs", "rows", "cols", "offset", "aux"}
         assert any(n["op"] == "const" and n["vm_op"] == "cst" for n in g["nodes"])
         assert any(n["op"] == "input" and n["vm_op"] == "inp" for n in g["nodes"])
-        # offsets are cumulative in node order for every node that owns a slot;
-        # const nodes own none — their data lives in the baked blob and is read
-        # in place — so they sit at the current end and do not advance it.
-        prev_end = 0
-        for n in g["nodes"]:
-            assert n["offset"] == prev_end
-            if n["op"] != "const":
-                prev_end += n["rows"] * n["cols"]
+        _assert_liveness_layout(g)
 
     def test_deltau_manifest_differs_op_wise(self, manifests):
         """DeltaU vs base reports differ op-wise: solve_qp present, n_vars pair."""
@@ -2631,6 +2685,43 @@ class TestBuildManifest:
             assert mn["inputs"] == zn["inputs"], f"node {mn['i']} wiring mismatch"
             assert mn["rows"] == zn["rows"] and mn["cols"] == zn["cols"], f"node {mn['i']} shape mismatch"
             assert mn["aux"] == zn["aux"], f"node {mn['i']} aux mismatch"
+
+    def test_reuse_allocation_is_bit_identical_to_cumulative(self, tmp_path_factory):
+        """Both allocation schemes compile the same node table and agree bit-for-bit.
+
+        ``lower_zig(reuse=...)`` changes only ``buf_len`` and the slot offsets;
+        the op sequence, shapes and const blob are untouched, so the two .so's
+        must produce identical outputs for identical inputs. Guards against an
+        allocator that aliases a live buffer (visible as a mismatch, not a
+        build error).
+        """
+        cg = build_base_graph()
+
+        libs = {}
+        for scheme in ("reuse", "cumulative"):
+            d = tmp_path_factory.mktemp(f"reuse_{scheme}")
+            graph = d / "graph_data.zig"
+            libs[scheme] = _build_so(cg, d, graph_path=graph, reuse=(scheme == "reuse"))[0]
+
+        n_out, n_state = output_split(cg)
+        rng = np.random.default_rng(0)
+        for _ in range(8):
+            packed = pack_arrays(cg, random_inputs(cg, rng))
+            out_reuse, state_reuse = step_so(libs["reuse"], packed, n_out, n_state)
+            out_cum, state_cum = step_so(libs["cumulative"], packed, n_out, n_state)
+            np.testing.assert_array_equal(out_reuse, out_cum)
+            np.testing.assert_array_equal(state_reuse, state_cum)
+
+    def test_reuse_build_is_smaller(self, tmp_path_factory):
+        """The reuse build reports the same graph at a strictly smaller buf_len."""
+        cg = build_base_graph()
+        buffers = {}
+        for scheme in ("reuse", "cumulative"):
+            d = tmp_path_factory.mktemp(f"size_{scheme}")
+            graph = d / "graph_data.zig"
+            lower_zig(cg, str(graph), reuse=(scheme == "reuse"))
+            buffers[scheme] = json.loads((d / "graph_data_manifest.json").read_text())["buf_len"]
+        assert buffers["reuse"] < buffers["cumulative"]
 
     def test_lowering_is_deterministic(self, tmp_path):
         """Two lowers of the same graph produce byte-identical manifests."""
