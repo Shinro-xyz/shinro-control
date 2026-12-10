@@ -169,16 +169,28 @@ codegen, the lowering, an estimator, or the measurement path.
 4. **ONNX scope.** Single-input MLP / LSTM / GRU / RNN action policies, plus
    CNN backbones (conv/pool, and `BatchNormalization` as a per-channel affine).
    Decoder/transformer graphs are rejected structurally: no causal mask, no
-   kv-cache, no autoregressive sampling. **Encoder** (bidirectional) attention
-   itself is expressible as a graph — `gemm(transB=True)` QKV projections feed the
-   fused `attn` op, which is one pure function of `q`/`k`/`v` over a fixed token
-   axis — and the importer maps ONNX `Attention` (opset 23/25) onto it one node
-   for one, for encoder self-attention on 1-D/2-D operands. `is_causal=1`, an
-   `attn_mask` operand, `past_key`/`past_value`, the sliding windows, `softcap`
-   and GQA/MQA are refused by name. Note what this does *not* buy: a torch
-   export decomposed into MatMul/Softmax/Transpose still dies at
-   `Transpose(perm=[0,2,1,3])`, because the head axis has no place in a 2-D
-   value — export the block as the fused op instead.
+   kv-cache, no autoregressive sampling. **Encoder** (bidirectional) attention is
+   supported, and a real `torch.nn.MultiheadAttention` policy exported with
+   `dynamo=True, opset_version=23` imports end to end: its fused `Attention`
+   node maps one-for-one onto the `attn` op, and the two idioms around it are
+   rewritten rather than approximated —
+   - the **packed-QKV split** (`in_proj_weight` is one matrix, so the exporter
+     does `Reshape → Unsqueeze → Transpose[split,…] → Squeeze → Gather(axis=0)`)
+     becomes one matmul per part against a **column slice** of that weight, since
+     the split is three column blocks of one product;
+   - the **head-major operand chain** (`Reshape → Transpose[1,0,2] → Reshape`,
+     because opset 23 takes Q/K/V as `(batch, heads, seq, head_size)`) is a
+     restatement of the layout the fused op already works in, so it is aliased
+     away. `q_num_heads` is only required for the 3-D operand form; a 4-D operand
+     names the head count on axis 1.
+
+   Refused by name: `is_causal=1`, an `attn_mask` operand,
+   `past_key`/`past_value`, the sliding windows, `softcap`, GQA/MQA. What this
+   does *not* buy: an export **decomposed** into MatMul/Softmax/Transpose
+   (dynamo at opset ≤18, the legacy exporter) still dies at the head transpose,
+   because without a fused node there is nothing to recognise the cluster
+   against — the head axis is real data movement for a 2-D VM. Export the block
+   as the fused op instead.
 5. **Plug-in contract is the product.** Five ABCs + `register_*` + TOML, wired by
    the factory; experts never touch internals. `Plant.step(u)` is the expert's
    boundary (actuator-space or task-space, their choice).
