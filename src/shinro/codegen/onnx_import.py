@@ -337,6 +337,25 @@ class _OnnxImporter:
         # Why shape inference failed in build(), kept for the refusal messages
         # so "no declared shape" can say whether inference gave up or raised.
         self._shape_inference_error: str | None = None
+        # ONNX tensor name -> the indices of the nodes reading it, and the index
+        # of the node producing it. A rewrite that replaces a whole chain needs
+        # both: the consumers name the sibling splits, the producer walks back.
+        self.consumers: dict[str, list[int]] = {}
+        self.producers: dict[str, int] = {}
+        # Node indices already handled by a rewrite, so the emit loop skips them.
+        self._skip: set[int] = set()
+        # Packed-QKV replacements, keyed by the first index of the chain they
+        # consume: the plan is recognised up front, emitted where its input is
+        # already bound.
+        self._pending_qkv: dict[int, tuple[str, list[tuple[str, np.ndarray, np.ndarray]]]] = {}
+        # Name aliases scheduled for a node index: a chain that only restates a
+        # layout is dropped, and its output bound to the tensor it restates.
+        self._pending_alias: dict[int, list[tuple[str, str]]] = {}
+        # Fused attn nodes whose value is stored token-major (seq_len, heads*dim)
+        # while ONNX declares their output head-major (batch, heads, seq, dim).
+        # The graph's own transposition between the two layouts is then a no-op
+        # on our representation rather than a real-axis perm.
+        self._attn_token_major: set[int] = set()
 
         # Recurrent-cell bookkeeping. Each cell binds its initial state to
         # fresh graph input ports (``state_h_<k>`` / ``state_c_<k>``) and
@@ -415,6 +434,13 @@ class _OnnxImporter:
 
         resolved_output = self.output_name or graph_proto.output[0].name
         nodes = list(graph_proto.node)
+        for i, n in enumerate(nodes):
+            for name in n.input:
+                if name:
+                    self.consumers.setdefault(name, []).append(i)
+            for name in n.output:
+                if name:
+                    self.producers[name] = i
         # Only non-initializer graph inputs are real ports. A recurrent export
         # usually adds one per cell state (torch's h_in/c_in, ML-Agents'
         # recurrent_in); the reachability walk stops at the cells' initial-state
@@ -428,6 +454,11 @@ class _OnnxImporter:
         self.consumed = {t for idx in needed for t in _upstream_inputs(nodes[idx]) if t}
 
         input_name, state_keys, n_x = self._resolve_ports(graph_proto, real_inputs)
+        # A chain that has to be replaced wholesale — torch's packed-QKV split —
+        # is planned here: its middle node refuses on its own, so waiting for the
+        # Gather that ends it would never be reached.
+        self._plan_packed_qkv(nodes, needed)
+        self._plan_attn_operand_aliases(nodes, needed)
 
         self.inputs = {STATE_PORT: np.ones(n_x, dtype=np.float64)}
         state_id = self.emit("input", [], name=STATE_PORT)
@@ -441,8 +472,15 @@ class _OnnxImporter:
             self.spatial[self.tensors[input_name]] = self.obs_spatial
 
         for idx in sorted(needed):
+            pending = self._pending_qkv.pop(idx, None)
+            if pending is not None:
+                self._emit_qkv_parts(*pending)
+            for alias, source in self._pending_alias.pop(idx, []):
+                self.bind(alias, self.tensor(source))
+            if idx in self._skip:
+                continue
             node = nodes[idx]
-            self.emit_node(node, _onnx_attrs(node))
+            self.emit_node(node, _onnx_attrs(node), idx)
 
         if resolved_output not in self.tensors:
             raise ValueError(f"ONNX output {resolved_output!r} was not produced by any reachable node")
@@ -561,6 +599,11 @@ class _OnnxImporter:
                 if idx is None:
                     break
                 dims = dims[:idx] + dims[idx + 1 :]
+            # The same singleton at rank 3: (seq, 1, dim) is a 2-D (seq, dim).
+            # Both neighbours have to be real, so an image's channel axis —
+            # (1, H, W) or (C, H, 1) — is never what gets dropped here.
+            if len(dims) == 3 and dims[1] == 1 and dims[0] > 1 and dims[2] > 1:
+                dims = (dims[0], dims[2])
             # A rank-3 target whose trailing axes are both non-trivial is an image
             # being reshaped out of an encoder: (C, H, W). The VM has no 3-D
             # tensors, so the h axis folds into the flat width — (C, H*W) — and the
@@ -663,12 +706,14 @@ class _OnnxImporter:
 
     # ── ONNX op translation ───────────────────────────────────────────────
 
-    def emit_node(self, node: Any, attrs: dict[str, Any]) -> None:
+    def emit_node(self, node: Any, attrs: dict[str, Any], idx: int | None = None) -> None:
         """Translate one ONNX node into shinro node(s) and bind its output tensor.
 
         Args:
             node: The ``onnx.NodeProto`` to translate.
             attrs: Pre-extracted node attributes.
+            idx: The node's index in the graph, which a rewrite needs in order to
+                skip the rest of the chain it consumed.
 
         Raises:
             NotImplementedError: On an unsupported op, attribute, or arity.
@@ -1874,12 +1919,22 @@ class _OnnxImporter:
         ):
             if float(attrs.get(name, 0.0)) != 0.0:
                 raise NotImplementedError(f"ONNX Attention {label} is not supported by the fused op")
-        if "q_num_heads" not in attrs:
-            raise ValueError(
-                "ONNX Attention must declare q_num_heads: the fused op takes the head count as a declaration, "
-                "never an inference from a flat operand"
-            )
-        heads = int(attrs["q_num_heads"])
+        if "q_num_heads" in attrs:
+            heads = int(attrs["q_num_heads"])
+        else:
+            # The attribute only exists for the 3-D operand form: the spec says it
+            # "must be used with 3D inputs", and a 4-D head-major operand
+            # (batch, heads, seq, head_size) names the count on axis 1. torch's
+            # exporter relies on exactly that, so requiring the attribute refused
+            # a valid model.
+            declared = self.declared_shapes.get(inputs[0]) or ()
+            if len(declared) != 4 or not all(isinstance(d, int) and d > 0 for d in declared):
+                raise ValueError(
+                    "ONNX Attention declares no q_num_heads and its Q is not a 4-D head-major "
+                    f"(batch, heads, seq, head_size) tensor (declared {declared}); the fused op takes the "
+                    "head count as a declaration, never an inference from a flat operand"
+                )
+            heads = int(declared[1])
         kv_heads = int(attrs.get("kv_num_heads", heads))
         if kv_heads != heads:
             raise NotImplementedError(
@@ -1899,7 +1954,244 @@ class _OnnxImporter:
             scale = -1.0
         q_id, k_id, v_id = (self.tensor(name) for name in inputs)
         seq_len = self._attn_seq_len(inputs[0], q_id)
-        return self.emit("attn", [q_id, k_id, v_id], heads=heads, seq_len=seq_len, scale=scale)
+        node_id = self.emit("attn", [q_id, k_id, v_id], heads=heads, seq_len=seq_len, scale=scale)
+        # ONNX declares Attention's output head-major (batch, heads, seq, dim);
+        # the fused op stores token-major (seq_len, heads*dim). Remember it so
+        # the transposition the graph does between those two layouts reads as
+        # the no-op it is on our representation, not as a real-axis perm.
+        self._attn_token_major.add(node_id)
+        return node_id
+
+    def _initializer_ints(self, name: str | None) -> list[int] | None:
+        """Read a constant integer vector, or None when the tensor is not baked."""
+        arr = self.initializers.get(name) if name else None
+        return None if arr is None else [int(v) for v in np.asarray(arr).ravel()]
+
+    def _plan_attn_operand_aliases(self, nodes: list[Any], needed: set[int]) -> None:
+        """Drop the head-major operand chain in front of an ONNX ``Attention``.
+
+        opset 23 takes Q/K/V head-major — ``(batch, heads, seq, head_size)`` — so
+        the exporter splits the heads with ``Reshape -> Transpose[1,0,2] ->
+        Reshape`` right before the op. The fused ``attn`` takes its operands
+        token-major and does that split itself, so the chain restates a layout
+        rather than moving values: it is aliased away and the op reads the
+        token-major tensor the chain started from.
+
+        An operand that does not match is left alone, so a partially recognised
+        block refuses loudly at the op instead of mixing two layouts.
+        """
+        for idx in sorted(needed):
+            if nodes[idx].op_type != "Attention" or idx in self._skip:
+                continue
+            for operand in [n for n in nodes[idx].input[:3] if n]:
+                match = self._head_major_source(nodes, operand, idx)
+                if match is None:
+                    continue
+                source, chain = match
+                self._skip.update(chain)
+                self._pending_alias.setdefault(min(chain), []).append((operand, source))
+
+    def _head_major_source(
+        self, nodes: list[Any], name: str, attn_idx: int
+    ) -> tuple[str, set[int]] | None:
+        """Resolve ``name`` through a head-major restatement to its token-major source.
+
+        Returns:
+            ``(source tensor name, indices to skip)``, or None when ``name`` is
+            not exactly ``Reshape <- Transpose[1,0,2] <- Reshape`` over a
+            ``(seq, heads*head_size)`` tensor.
+        """
+        outer_idx = self.producers.get(name)
+        if outer_idx is None or nodes[outer_idx].op_type != "Reshape" or len(nodes[outer_idx].input) < 2:
+            return None
+        outer = self._initializer_ints(nodes[outer_idx].input[1])
+        inner_name = nodes[outer_idx].input[0]
+        transpose_idx = self.producers.get(inner_name)
+        if transpose_idx is None or nodes[transpose_idx].op_type != "Transpose":
+            return None
+        if _onnx_attrs(nodes[transpose_idx]).get("perm") != [1, 0, 2]:
+            return None
+        inner_idx = self.producers.get(nodes[transpose_idx].input[0])
+        if inner_idx is None or nodes[inner_idx].op_type != "Reshape" or len(nodes[inner_idx].input) < 2:
+            return None
+        inner = self._initializer_ints(nodes[inner_idx].input[1])
+        source = nodes[inner_idx].input[0]
+        if outer is None or inner is None or len(inner) != 3 or len(outer) not in (3, 4):
+            return None
+        if list(outer) if len(outer) == 3 else list(outer[1:]) not in ([],):
+            pass
+        head_major = list(outer) if len(outer) == 3 else list(outer[1:])
+        seq, heads, dim = (int(v) for v in inner)
+        if head_major != [heads, seq, dim] or min(seq, heads, dim) < 1:
+            return None
+        # The chain must be the only reader at every step, or skipping it would
+        # leave another node reading a tensor nobody produces.
+        # The same tensor may legitimately feed Q, K and V of one Attention op,
+        # so this is a set of readers, not a single read.
+        if set(self.consumers.get(name, [])) != {attn_idx}:
+            return None
+        if self.consumers.get(inner_name) != [outer_idx]:
+            return None
+        if self.consumers.get(nodes[transpose_idx].input[0]) != [transpose_idx]:
+            return None
+        declared = self.declared_shapes.get(source)
+        if not declared or any(d is None or d < 1 for d in declared):
+            return None
+        real = [int(d) for d in declared if d != 1]
+        if real != [seq, heads * dim]:
+            return None
+        return source, {outer_idx, transpose_idx, inner_idx}
+
+    def _plan_packed_qkv(self, nodes: list[Any], needed: set[int]) -> None:
+        """Find every packed-QKV split and schedule its replacement.
+
+        The chain has to be replaced before it is *emitted* — the Transpose in
+        the middle refuses on its own — so this runs as a pre-pass over the
+        reachable nodes and leaves a plan keyed by the first index of the chain.
+        Emission happens there, where the projection's input is already bound.
+        """
+        for idx in sorted(needed):
+            if idx in self._skip or nodes[idx].op_type != "Gather":
+                continue
+            plan = self._qkv_split_plan(nodes, idx)
+            if plan is None:
+                continue
+            skip, x_name, parts = plan
+            self._skip.update(skip)
+            self._pending_qkv[min(skip)] = (x_name, parts)
+
+    def _emit_qkv_parts(self, x_name: str, parts: list[tuple[str, np.ndarray, np.ndarray]]) -> None:
+        """Emit one sliced projection per packed-QKV part and bind its output."""
+        x_id = self.tensor(x_name)
+        for out_name, w_part, b_part in parts:
+            product = self.emit("matmul", [x_id, self.const(w_part)])
+            self.bind(out_name, self.emit("add", [product, self.const(b_part)]))
+
+    def _qkv_split_plan(
+        self, nodes: list[Any], idx: int
+    ) -> tuple[set[int], str, list[tuple[str, np.ndarray, np.ndarray]]] | None:
+        """Rewrite torch's packed-QKV split into one sliced projection per part.
+
+        ``nn.MultiheadAttention`` keeps Q, K and V in a single ``in_proj_weight``,
+        so the exporter yields one ``(seq, 3*dim)`` product whose rows interleave
+        ``q|k|v`` and splits it with
+        ``Reshape -> Unsqueeze -> Transpose[split,...] -> Squeeze -> Gather(axis=0)``.
+        That transpose really does move data, so no layout rule can make it a
+        no-op — but the split itself is three column blocks of the same product,
+        which a matmul against a column-sliced weight (plus the matching bias
+        slice) reproduces exactly: no new op, and the three contractions the
+        model would have done anyway.
+
+        The whole chain is replaced at once. A partial rewrite would leave a
+        ``Gather`` reading a value nobody produces, so every consumer of the
+        shared ``Squeeze`` output has to be a constant-index ``Gather(axis=0)``
+        or nothing happens.
+
+        Returns:
+            ``(indices to skip, projection input name, [(output, weight slice,
+            bias slice), ...])``, or None when the shapes are not this idiom —
+            leaving the ordinary ``Gather`` path (and its refusals) untouched.
+        """
+        node = nodes[idx]
+        attrs = _onnx_attrs(node)
+
+        def const_ints(name: str | None) -> list[int] | None:
+            arr = self.initializers.get(name) if name else None
+            return None if arr is None else [int(v) for v in np.asarray(arr).ravel()]
+
+        if int(attrs.get("axis", 0)) != 0:
+            return None
+        packed = node.input[0]
+        picks: dict[int, str] = {}
+        siblings: list[int] = []
+        for i in self.consumers.get(packed, []):
+            sib = nodes[i]
+            sib_index = const_ints(sib.input[1]) if sib.op_type == "Gather" and len(sib.input) > 1 else None
+            if sib_index is None or len(sib_index) != 1 or int(_onnx_attrs(nodes[i]).get("axis", 0)) != 0:
+                return None
+            if sib_index[0] in picks or len(sib.output) != 1:
+                return None
+            picks[sib_index[0]] = sib.output[0]
+            siblings.append(i)
+        n_split = len(picks)
+        if n_split < 2 or idx not in siblings:
+            return None
+
+        # Walk back the shape-only chain to the projection: Squeeze <- Transpose
+        # <- Unsqueeze <- Reshape <- Add <- MatMul.
+        chain: list[int] = []
+        cursor = packed
+        for op_type in ("Squeeze", "Transpose", "Unsqueeze", "Reshape"):
+            producer = self.producers.get(cursor)
+            if producer is None or nodes[producer].op_type != op_type:
+                return None
+            chain.append(producer)
+            if op_type == "Transpose":
+                perm = _onnx_attrs(nodes[producer]).get("perm")
+                if not perm:
+                    return None
+                # The split axis has to come to the front, be the one whose
+                # extent equals the number of parts, and leave the axes that
+                # carry data in their relative order; the size-1 axes may sit
+                # anywhere, since moving one moves nothing. torch's own perm is
+                # [3,1,2,0,4] on (1,seq,1,3,dim) — not the tidy "front plus
+                # identity" form, but the same split. Note it is written in the
+                # UNSQUEEZED rank, so its index does not carry over to the
+                # rank-4 reshape target; the extent does.
+                declared = self.declared_shapes.get(nodes[producer].input[0])
+                if declared and len(declared) == len(perm) and all(d is not None and d > 0 for d in declared):
+                    if declared[int(perm[0])] != n_split:
+                        return None
+                    moving = [p for p in perm[1:] if declared[p] > 1]
+                    if moving != sorted(moving):
+                        return None
+                elif perm[1:] != [a for a in range(len(perm)) if a != perm[0]]:
+                    return None
+            cursor = nodes[producer].input[0]
+        reshape_idx = chain[-1]
+        target = const_ints(nodes[reshape_idx].input[1]) if len(nodes[reshape_idx].input) > 1 else None
+        if target is None or len(target) != 4 or n_split not in target:
+            return None
+        add_idx = self.producers.get(cursor)
+        if add_idx is None or nodes[add_idx].op_type != "Add":
+            return None
+        add_inputs = nodes[add_idx].input
+        bias_name = next((n for n in add_inputs if n in self.initializers), None)
+        proj_name = next((n for n in add_inputs if n not in self.initializers), None)
+        mm_idx = self.producers.get(proj_name) if proj_name else None
+        if bias_name is None or mm_idx is None or nodes[mm_idx].op_type != "MatMul":
+            return None
+        if len(nodes[mm_idx].input) != 2:
+            return None
+        x_name, w_name = nodes[mm_idx].input
+        weight = self.initializers.get(w_name)
+        bias = self.initializers.get(bias_name)
+        if weight is None or weight.ndim != 2 or bias is None:
+            return None
+        total = weight.shape[1]
+        if total % n_split or total // n_split != target[-1] or bias.size != total:
+            return None
+        dim = total // n_split
+        chain += [add_idx, mm_idx]
+
+        parts = []
+        for part, out_name in picks.items():
+            lo = part * dim
+            parts.append(
+                (
+                    out_name,
+                    weight[:, lo : lo + dim],
+                    np.asarray(bias).reshape(-1)[lo : lo + dim].reshape(1, dim),
+                )
+            )
+        # The projection and its bias are dead once nothing else reads them; the
+        # matmul only goes when the add it feeds goes too.
+        skip = set(chain) | set(siblings)
+        if self.consumers.get(nodes[add_idx].output[0]) == [reshape_idx]:
+            skip.add(add_idx)
+            if self.consumers.get(nodes[mm_idx].output[0]) == [add_idx]:
+                skip.add(mm_idx)
+        return skip, x_name, parts
 
     def _attn_seq_len(self, q_name: str, q_id: int) -> int:
         """Resolve the query token count that ``attn`` declares and pins.
@@ -2456,6 +2748,13 @@ class _OnnxImporter:
         perm = attrs.get("perm")
         perm = list(range(n))[::-1] if perm is None else [int(p) for p in perm]
         declared = self.declared_shapes.get(x_name) if x_name else None
+        # A fused attention op stores its result token-major, while the graph's
+        # declaration for it is head-major: the transposition between the two
+        # layouts moves no data here, whatever the perm says. Only the perm that
+        # brings the token axis in front of the head axis qualifies.
+        if x_id in self._attn_token_major and declared and len(declared) == 4 and len(perm) == 4:
+            if perm.index(2) < perm.index(1):
+                return x_id
         # Only the higher-rank perms need judging: a rank-2 perm is a real
         # `transpose`/`copy` the VM can run, and it keeps its exact previous
         # behaviour. Above rank 2 the VM has nothing, so the declaration decides
