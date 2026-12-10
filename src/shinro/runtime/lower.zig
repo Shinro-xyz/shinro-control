@@ -748,7 +748,7 @@ pub fn Vm(comptime Ctx: type) type {
                     }
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
-                // conv.Conv2d (im2col → la.gemm → channel-major copy-out), with
+                // conv.Conv2d (im2col → the channel-major contraction), with
                 // 1-D as the h = 1 case. Operands [x, w, b]: x is
                 // (channel_in, h_in*w_in) row-major, w is (weight_rows, patch_len)
                 // — (cout_g, …) when shared, (channel_out, …) when grouped — and b
@@ -762,17 +762,26 @@ pub fn Vm(comptime Ctx: type) type {
                     const b_n = g.nodes[node.inputs[2]];
                     const C = ConvType(g, node);
 
+                    // Writes this node's workspace slot directly, like the
+                    // `.matmul`/`.gemm` arms above and `.pool` below. A single
+                    // activation here is larger than an 8 MiB stack on aarch64
+                    // (mobilenetv2's widest is 96 x 12544 doubles, 9.19 MiB), so
+                    // any by-value materialisation of it overflows no matter which
+                    // frame it lands in — which is why the destination form had to
+                    // reach inside `apply`, not merely into this arm. `out` cannot
+                    // alias `x`/`w`/`b`: all three are inputs of this node, so the
+                    // live-interval allocator never reuses their slots for it.
+                    //
                     // An f32-exact weight baked into const_blob_f32 selects the
                     // mixed-dtype path — node_input_at knows only .cst, so the f32
                     // blob is sliced here exactly as in the .gemm arm.
-                    const r = if (w_n.op == .cst_f32) blk: {
+                    if (w_n.op == .cst_f32) {
                         const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                        break :blk C.forward(f32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
-                    } else blk: {
+                        C.forwardInto(f32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
+                    } else {
                         const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        break :blk C.forward(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len]);
-                    };
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        C.forwardInto(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
+                    }
                 },
                 // .pool — max/average pooling: one window reduction per output
                 // position over pool.Pool2d, with 1-D as the h = 1 case. One

@@ -212,18 +212,58 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             }
         }
 
-        /// One partition: im2col → gemm → channel-major copy-out.
+        /// One partition: im2col → the channel-major contraction, written into
+        /// `dst`.
         ///
-        /// gemm gives `r[p][o] = Σ_cols cols[p][·]·w[o][·] + bias[o]` via
-        /// `m = spatial_out, n = cout_s, transB = true`; the bias rides gemm's
-        /// `c_len == n` row case, i.e. exactly one value per output channel. The
-        /// result is position-major, so the copy-out transposes it back to the
-        /// graph's `(cout_s, spatial_out)` contract — that transpose is the line
-        /// that silently wrote every output channel onto row 0 when it was wrong.
+        /// The graph's contract for this node is `(cout_s, spatial_out)`
+        /// channel-major, while one position's contraction naturally yields a
+        /// `(cout_s,)` column. So the loop order is channel-outer,
+        /// position-inner: every output channel's row is a contiguous run of
+        /// `dst`, and the contract is written directly instead of being produced
+        /// position-major and transposed afterwards. (Getting that transpose
+        /// wrong is the bug that once silently wrote every output channel onto
+        /// row 0.)
+        ///
+        /// `la.dot` is the same contraction `la.gemm` performs, called with the
+        /// same operands in the same order (the f64 `cols` row first, the `TB`
+        /// weight row second), so the arithmetic is unchanged — only where the
+        /// result lands. `gemm`'s `alpha`/`beta` were both 1.0 here, and the bias
+        /// rode its `c_len == n` per-column case, i.e. one value per output
+        /// channel.
         ///
         /// `w` is one group's row block: the shared block when `shared`, otherwise
         /// this group's own. The caller decides, because only the row count says
         /// which convention the weight was baked for.
+        pub fn applyInto(
+            comptime TB: type,
+            x: []align(1) const f64,
+            w: []align(1) const TB,
+            b: []align(1) const f64,
+            comptime bias_len: usize,
+            cols: *[cols_len]f64,
+            dst: []f64,
+        ) void {
+            comptime {
+                if (bias_len != 1 and bias_len != cout_s)
+                    @compileError("conv: per-sample bias must be (cout_s,) or a scalar");
+            }
+            im2col(x, cols);
+            for (0..cout_s) |o| {
+                const wrow = w[o * patch_len ..][0..patch_len];
+                const bias = if (bias_len == 1) b[0] else b[o];
+                for (0..spatial_out) |j| {
+                    dst[o * spatial_out + j] = la.dot(
+                        patch_len,
+                        TB,
+                        cols[j * patch_len ..][0..patch_len],
+                        wrow,
+                    ) + bias;
+                }
+            }
+        }
+
+        /// [`applyInto`]'s block returned by value; see the module doc in
+        /// linalg.zig for when to use which convention.
         pub fn apply(
             comptime TB: type,
             x: []align(1) const f64,
@@ -232,53 +272,35 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             comptime bias_len: usize,
             cols: *[cols_len]f64,
         ) [cout_s * spatial_out]f64 {
-            comptime {
-                if (bias_len != 1 and bias_len != cout_s)
-                    @compileError("conv: per-sample bias must be (cout_s,) or a scalar");
-            }
-            im2col(x, cols);
-            const r = la.gemm(
-                spatial_out,
-                patch_len,
-                cout_s,
-                1.0,
-                1.0,
-                true,
-                TB,
-                cols,
-                w,
-                b,
-                if (bias_len == 1) 1 else cout_s,
-            );
-
             var out: [cout_s * spatial_out]f64 = undefined;
-            for (0..spatial_out) |j| {
-                for (0..cout_s) |o| {
-                    out[o * spatial_out + j] = r[j * cout_s + o];
-                }
-            }
+            applyInto(TB, x, w, b, bias_len, cols, &out);
             return out;
         }
 
-        /// Whole layer: one `apply` per group. Group `si` reads input channels
-        /// `[si*cin_s, (si+1)*cin_s)`, writes output channels
-        /// `[si*cout_s, (si+1)*cout_s)`, and contracts the `si`-th weight row block
-        /// — or the one shared block when `shared`, which is the whole difference
-        /// between the two conventions. With `groups == 1` this is a plain
-        /// convolution.
-        pub fn forward(
+        /// Whole layer: one `applyInto` per group, written straight into `dst`.
+        /// Group `si` reads input channels `[si*cin_s, (si+1)*cin_s)`, writes
+        /// output channels `[si*cout_s, (si+1)*cout_s)`, and contracts the `si`-th
+        /// weight row block — or the one shared block when `shared`, which is the
+        /// whole difference between the two conventions. With `groups == 1` this is
+        /// a plain convolution.
+        ///
+        /// Each group's block is written in place at its own offset in `dst`, so
+        /// the per-group result is never materialised and copied: the old shape
+        /// reserved a `cout_s*spatial_out` stack array per group and then copied it
+        /// into `out[si*cout_s*spatial_out..]`.
+        pub fn forwardInto(
             comptime TB: type,
             x: []align(1) const f64,
             w: []align(1) const TB,
             b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
-        ) [channel_out * spatial_out]f64 {
+            dst: []f64,
+        ) void {
             comptime {
                 if (bias_len != 1 and bias_len != channel_out)
                     @compileError("conv: bias must be (channel_out,) or a scalar");
             }
-            var out: [channel_out * spatial_out]f64 = undefined;
             for (0..groups) |si| {
                 const xs: []align(1) const f64 = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
                 const bs: []align(1) const f64 = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
@@ -289,9 +311,31 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     w[0 .. cout_s * patch_len]
                 else
                     w[si * cout_s * patch_len ..][0 .. cout_s * patch_len];
-                const r = apply(TB, xs, ws, bs, if (bias_len == 1) 1 else cout_s, cols);
-                for (0..cout_s * spatial_out) |i| out[si * cout_s * spatial_out + i] = r[i];
+                applyInto(
+                    TB,
+                    xs,
+                    ws,
+                    bs,
+                    if (bias_len == 1) 1 else cout_s,
+                    cols,
+                    dst[si * cout_s * spatial_out ..],
+                );
             }
+        }
+
+        /// [`forwardInto`]'s layer returned by value; see the module doc in
+        /// linalg.zig for when to use which convention. The VM's `.conv` arm uses
+        /// `forwardInto`, because a layer's output is activation-sized.
+        pub fn forward(
+            comptime TB: type,
+            x: []align(1) const f64,
+            w: []align(1) const TB,
+            b: []align(1) const f64,
+            comptime bias_len: usize,
+            cols: *[cols_len]f64,
+        ) [channel_out * spatial_out]f64 {
+            var out: [channel_out * spatial_out]f64 = undefined;
+            forwardInto(TB, x, w, b, bias_len, cols, &out);
             return out;
         }
     };
