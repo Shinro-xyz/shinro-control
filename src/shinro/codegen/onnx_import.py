@@ -49,6 +49,12 @@ Supported ONNX surface — everything else raises ``NotImplementedError``:
   channel-axis shape, so it needs no kernel. ``training_mode=1`` (batch
   statistics, running-statistic outputs) and ``spatial=0`` are rejected loudly,
   as is a parameter that is not a baked constant.
+- ``Attention`` — lowered to the fused encoder ``attn`` op, one node onto one:
+  the op's operands are already the projected Q/K/V, ``q_num_heads`` is the
+  kernel's ``heads``, and an absent ``scale`` is the kernel's
+  ``1/sqrt(head_dim)`` sentinel. Encoder self-attention only: ``is_causal``,
+  ``attn_mask``, ``past_key``/``past_value``, the sliding windows, ``softcap``
+  and GQA/MQA are all rejected loudly rather than approximated.
 - ``Gelu`` — lowered to the fused tanh-approx ``gelu`` op; ``approximate``
   must be ``"tanh"`` (the exact erf default is rejected loudly)
 - ``LSTM`` / ``GRU`` / ``RNN`` — lowered to one fused cell each, replacing the
@@ -114,6 +120,7 @@ _SUPPORTED_OPS = frozenset(
         "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
         "Relu", "Tanh", "Sigmoid", "Elu", "LeakyRelu", "Gelu", "Softmax", "LayerNormalization",
         "BatchNormalization",
+        "Attention",
         "Neg", "Abs", "Exp", "Sqrt", "Log", "Mod",
         "Clip", "Constant", "Identity", "Flatten", "Reshape", "Transpose",
         "Squeeze", "Unsqueeze", "Cast", "Shape", "ConstantOfShape", "Gather", "Concat", "Slice",
@@ -189,6 +196,24 @@ _AVERAGE_POOL_OPS = frozenset({"AveragePool", "GlobalAveragePool"})
 #: Pooling ops that reduce the whole spatial extent, i.e. take their window from the
 #: input rather than from ``kernel_shape``.
 _GLOBAL_POOL_OPS = frozenset({"GlobalAveragePool", "GlobalMaxPool"})
+#: Attributes ``Attention`` may carry, across the opsets that define it (23 and
+#: 25). Each is either honoured or refused by name — none is silently ignored,
+#: because the fused kernel is a pure function of q, k and v with no mask, no
+#: cache and one head count.
+_ATTN_ATTRS = frozenset(
+    {
+        "q_num_heads",
+        "kv_num_heads",
+        "scale",
+        "is_causal",
+        "softcap",
+        "softmax_precision",
+        "left_window_size",
+        "right_window_size",
+        "qk_matmul_output_mode",
+    }
+)
+
 #: Attributes ``BatchNormalization`` may carry. In inference mode only
 #: ``epsilon`` (default 1e-5) still means anything — ``momentum`` is dead here
 #: because the running statistics are baked constants and never updated.
@@ -523,8 +548,19 @@ class _OnnxImporter:
         spatial: tuple[int, int] | None = None
         if op == "reshape" and "target_shape" in attrs:
             dims = tuple(int(d) for d in attrs["target_shape"])
-            while len(dims) > 2 and dims[0] == 1:
+            while len(dims) > 3 and dims[0] == 1:
                 dims = dims[1:]
+            # A size-1 axis carries no data, so an INTERIOR one can be dropped —
+            # but only while the shape is still rank 4+, i.e. only when it is
+            # what stands between this target and the 2-D form. Dropping one
+            # earlier would eat a 1-channel image's channel axis and hand the
+            # conv the height as its channel count (which it then refused, at
+            # the wrong end of the graph).
+            while len(dims) > 3:
+                idx = next((i for i, d in enumerate(dims) if d == 1), None)
+                if idx is None:
+                    break
+                dims = dims[:idx] + dims[idx + 1 :]
             # A rank-3 target whose trailing axes are both non-trivial is an image
             # being reshaped out of an encoder: (C, H, W). The VM has no 3-D
             # tensors, so the h axis folds into the flat width — (C, H*W) — and the
@@ -540,7 +576,9 @@ class _OnnxImporter:
         if value.ndim > 2:
             raise ValueError(
                 f"ONNX op {op!r} produced a rank-{value.ndim} tensor {value.shape}; the "
-                f"lowered VM supports 1-D and 2-D tensors only"
+                f"lowered VM supports 1-D and 2-D tensors only — a leading batch axis of 1 is the "
+                f"usual cause, and it has to be dropped (by a Reshape, or by exporting with that axis "
+                f"squeezed) rather than carried through the graph"
             )
         node_id = self.g.emit(op, inputs, value.shape, **attrs)
         self.values[node_id] = value
@@ -686,6 +724,8 @@ class _OnnxImporter:
             result = self.emit_layernorm(inputs, attrs)
         elif op_type == "BatchNormalization":
             result = self.emit_batchnorm(inputs, attrs)
+        elif op_type == "Attention":
+            result = self.emit_attention(inputs, attrs)
         elif op_type == "Gelu":
             result = self.emit_gelu(self.tensor(inputs[0]), attrs)
         elif op_type == "Elu":
@@ -708,7 +748,7 @@ class _OnnxImporter:
         elif op_type == "Reshape":
             result = self.emit_reshape(inputs, attrs)
         elif op_type == "Transpose":
-            result = self.emit_transpose(self.tensor(inputs[0]), attrs)
+            result = self.emit_transpose(self.tensor(inputs[0]), attrs, inputs[0])
         else:  # pragma: no cover — _SUPPORTED_OPS is disjoint from the above
             raise NotImplementedError(f"ONNX op {op_type!r} has no importer branch")
 
@@ -1790,6 +1830,108 @@ class _OnnxImporter:
             return self.const(np.fmod(va, vb) if fmod else np.mod(va, vb))
         return self.emit("mod", [a, b], fmod=fmod)
 
+    def emit_attention(self, inputs: list[str], attrs: dict[str, Any]) -> int:
+        """Emit the fused encoder ``attn`` op for ONNX ``Attention``.
+
+        The standard op's operands *are* the projected Q/K/V, so the mapping is
+        one node onto one: ``heads`` is the declared ``q_num_heads``,
+        ``seq_len`` the query token count, and ``scale`` the op's own value —
+        absent means ``1/sqrt(head_size)``, which is exactly the kernel's
+        ``scale = -1`` sentinel, so the two agree without a special case.
+
+        Only the encoder (bidirectional) self-attention form the kernel can
+        express is accepted. The rest is refused by name rather than
+        approximated, because each one changes the arithmetic and not the shape:
+        ``is_causal=1``, an ``attn_mask`` operand (the op has no mask port),
+        ``past_key``/``past_value``/``nonpad_kv_seqlen`` (no cache — state is the
+        host's job), the sliding windows, ``softcap``, and GQA/MQA
+        (``kv_num_heads != q_num_heads``).
+
+        Raises:
+            NotImplementedError: On any form above, or an unknown attribute.
+            ValueError: On a ``q_num_heads`` the spec requires but the graph
+                omits, a negative ``scale``, or a Q whose token axis is not
+                identifiable.
+        """
+        unknown = set(attrs) - _ATTN_ATTRS
+        if unknown:
+            raise NotImplementedError(f"ONNX Attention carries unsupported attribute(s): {sorted(unknown)}")
+        if len(inputs) != 3:
+            raise NotImplementedError(
+                f"ONNX Attention with {len(inputs)} input(s) is not supported: only encoder self-attention "
+                "(q, k, v) maps onto the fused op — attn_mask, past_key/past_value and nonpad_kv_seqlen "
+                "have no representation"
+            )
+        if int(attrs.get("is_causal", 0)) != 0:
+            raise NotImplementedError(
+                "ONNX Attention is_causal=1 is not supported: the fused op has no mask operand, and a causal "
+                "mask is decoder attention (host state), not arithmetic on ports"
+            )
+        for name, label in (
+            ("softcap", "softcap"),
+            ("left_window_size", "sliding-window attention (left_window_size)"),
+            ("right_window_size", "sliding-window attention (right_window_size)"),
+        ):
+            if float(attrs.get(name, 0.0)) != 0.0:
+                raise NotImplementedError(f"ONNX Attention {label} is not supported by the fused op")
+        if "q_num_heads" not in attrs:
+            raise ValueError(
+                "ONNX Attention must declare q_num_heads: the fused op takes the head count as a declaration, "
+                "never an inference from a flat operand"
+            )
+        heads = int(attrs["q_num_heads"])
+        kv_heads = int(attrs.get("kv_num_heads", heads))
+        if kv_heads != heads:
+            raise NotImplementedError(
+                f"ONNX Attention with kv_num_heads={kv_heads} and q_num_heads={heads} is GQA/MQA; the fused "
+                "op uses one head count for q, k and v"
+            )
+        if "scale" in attrs:
+            scale = float(attrs["scale"])
+            if scale < 0.0:
+                raise ValueError(
+                    f"ONNX Attention scale={scale} is negative; the fused op reserves a negative scale for "
+                    "its torch-default sentinel (1/sqrt(head_dim))"
+                )
+        else:
+            # An absent ONNX scale means 1/sqrt(head_size), which is exactly the
+            # kernel's negative sentinel — the two agree with no special case.
+            scale = -1.0
+        q_id, k_id, v_id = (self.tensor(name) for name in inputs)
+        seq_len = self._attn_seq_len(inputs[0], q_id)
+        return self.emit("attn", [q_id, k_id, v_id], heads=heads, seq_len=seq_len, scale=scale)
+
+    def _attn_seq_len(self, q_name: str, q_id: int) -> int:
+        """Resolve the query token count that ``attn`` declares and pins.
+
+        A 2-D ``(seq_len, heads*head_dim)`` operand names it in its rows. A flat
+        operand has no token axis to read, so it comes from the declaration. A
+        rank-3/4 operand cannot reach here — the op that produced it is already
+        refused by :meth:`emit`, since the VM is 1-D/2-D.
+
+        Raises:
+            ValueError: If the token count cannot be pinned to the operand.
+        """
+        shape = tuple(self.value_of(q_id).shape)
+        if len(shape) == 2:
+            return shape[0]
+        if len(shape) == 1:
+            declared = self.declared_shapes.get(q_name) or ()
+            # 3-D (batch, seq, hidden) and 4-D (batch, heads, seq, head_size)
+            # both carry the token axis at -2.
+            seq = declared[-2] if len(declared) >= 2 else None
+            if seq is None:
+                raise ValueError(
+                    f"ONNX Attention on a flat Q of {shape[0]} values cannot name its token count: declare "
+                    "the q_sequence_length axis, or pass Q as (seq_len, heads*head_dim)"
+                )
+            return int(seq)
+        raise ValueError(
+            f"ONNX Attention on a rank-{len(shape)} Q {shape} is not supported (the VM is 1-D/2-D): the "
+            "producer of Q has to drop the batch axis — export at batch_size=1 so that axis is squeezed, "
+            "or expect the rank refusal at whichever op produced it"
+        )
+
     def emit_batchnorm(self, inputs: list[str], attrs: dict[str, Any]) -> int:
         """Emit ONNX ``BatchNormalization`` as a per-channel affine.
 
@@ -2284,24 +2426,59 @@ class _OnnxImporter:
             target[target.index(-1)] = n_src // known
         return self.emit("reshape", [x_id], target_shape=tuple(target))
 
-    def emit_transpose(self, x_id: int, attrs: dict[str, Any]) -> int:
+    def emit_transpose(self, x_id: int, attrs: dict[str, Any], x_name: str | None = None) -> int:
         """Emit ``transpose`` (or ``copy`` for ``[0,1]``) for ONNX ``Transpose``.
 
-        Only the 2-D permutations are implemented (the VM's transpose is a 2-D
-        swap); any higher-rank perm is rejected loudly.
+        The permutation is judged against the **declared** rank first, and only
+        against the bound value when the file declares nothing usable. The bound
+        value has already lost the leading singleton axes the ONNX perm counts
+        (the VM is 2-D), so judging from it alone cannot distinguish a harmless
+        singleton slide from a real transpose — and padding the bound shape by
+        position *invents* axes the file never had, which is how a genuine
+        ``(1,3) -> (3,1)`` transpose once looked like a no-op.
+
+        A perm that only slides size-1 axes leaves the flat f64 order alone and
+        is therefore a reshape, usually a no-op; that covers the ``batch_first``
+        ``(S,B,E) <-> (B,S,E)`` transpose every torch attention export emits at
+        ``B=1``. A perm that reorders axes carrying more than one element moves
+        data, which a 2-D VM cannot express: it is refused, naming the fused
+        ``attn`` op as the way to keep the block.
+
+        Raises:
+            NotImplementedError: On an unknown attribute, or a permutation that
+                reorders real axes.
         """
         unknown = set(attrs) - {"perm"}
         if unknown:
             raise NotImplementedError(f"ONNX Transpose carries unsupported attribute(s): {sorted(unknown)}")
-        n = self.value_of(x_id).ndim
+        x = self.value_of(x_id)
+        n = x.ndim
         perm = attrs.get("perm")
         perm = list(range(n))[::-1] if perm is None else [int(p) for p in perm]
-        x = self.value_of(x_id)
-        # ONNX tensors here carry leading size-1 batch/seq axes that the VM
-        # collapses, so pad the shape back out before judging the permutation: a
-        # perm that only moves those collapsed singletons leaves the flat f64
-        # order untouched (the sequence-length-1 "take the last step" idiom) and
-        # is therefore a reshape — usually a no-op.
+        declared = self.declared_shapes.get(x_name) if x_name else None
+        # Only the higher-rank perms need judging: a rank-2 perm is a real
+        # `transpose`/`copy` the VM can run, and it keeps its exact previous
+        # behaviour. Above rank 2 the VM has nothing, so the declaration decides
+        # whether the node is a singleton slide (a reshape) or data movement.
+        if len(perm) > 2 and declared and len(declared) == len(perm) and all(d is not None and d > 0 for d in declared):
+            if perm == list(range(len(perm))):
+                return x_id
+            permuted = tuple(int(declared[p]) for p in perm)
+            # The flat order survives iff the axes carrying more than one element
+            # keep their relative order; moving a size-1 axis past anything is
+            # free. Exact, because it reads the layout the perm is written in.
+            moving = [p for p in perm if declared[p] > 1]
+            if moving == sorted(moving):
+                return self._reshape_to(x_id, _collapse_singletons(permuted))
+            raise NotImplementedError(
+                f"ONNX Transpose perm={perm} reorders real axes of {x_name!r} {declared} -> {permuted}: "
+                "the VM has no rank-3 transpose, so a head or batch permutation cannot be expressed as "
+                "data movement. Export the block as ONNX Attention (opset 23), which maps onto the "
+                "fused attn op, instead of its decomposition."
+            )
+        # No usable declaration: fall back to the bound value, padding it back out
+        # so a perm that only moves the collapsed singletons is still recognised
+        # (the sequence-length-1 "take the last step" idiom).
         rank = max(n, len(perm))
         pad = rank - n
         padded = (1,) * pad + tuple(x.shape)
@@ -2315,7 +2492,9 @@ class _OnnxImporter:
         if n != 2 or perm not in ([1, 0], [0, 1]):
             raise NotImplementedError(
                 f"ONNX Transpose perm={perm} on a rank-{n} input is not supported "
-                f"(only the 2-D [1,0] / [0,1] permutations are implemented)"
+                f"(only the 2-D [1,0] / [0,1] permutations are implemented) — a perm that moves a batch or "
+                f"head axis needs a rank-3 layout the VM does not have; export the block as ONNX Attention "
+                f"(which maps onto the fused attn op) instead of its decomposition"
             )
         return self.emit("copy" if perm == [0, 1] else "transpose", [x_id])
 
@@ -2554,6 +2733,18 @@ def _onnx_glue_eval(op_type: str, values: list[Any], attrs: dict[str, Any], nump
     if op_type == "Concat":
         return np.concatenate([np.asarray(v, dtype=np.float64) for v in values], axis=int(attrs.get("axis", 0)))
     raise NotImplementedError(f"cannot evaluate ONNX shape op {op_type!r} in numpy")
+
+
+def _collapse_singletons(shape: Any) -> tuple[int, ...]:
+    """Drop every size-1 dim, then apply the leading-singleton 2-D collapse.
+
+    A size-1 axis carries no data, so removing it is exact wherever it sits —
+    the leading-only helper cannot reduce ``(5, 1, 8)`` and would refuse a shape
+    the VM holds as ``(5, 8)``. Genuinely rank-3 targets still refuse, which is
+    what a real 3-D layout deserves.
+    """
+    dims = tuple(int(d) for d in shape if int(d) != 1) or (1,)
+    return _collapse_leading_singletons(dims)
 
 
 def _collapse_leading_singletons(shape: Any) -> tuple[int, ...]:
