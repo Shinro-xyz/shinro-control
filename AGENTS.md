@@ -166,13 +166,19 @@ codegen, the lowering, an estimator, or the measurement path.
 3. **Element-loop doctrine.** Keep the outer `inline for (g.nodes)` comptime
    dispatch, de-inline inner element loops to runtime `for`. De-inlining bought
    5–11× smaller `.so`, 35–106× faster compile, 1.4–2.1× tick.
-4. **ONNX scope.** Single-input MLP / LSTM / GRU / RNN action policies only.
+4. **ONNX scope.** Single-input MLP / LSTM / GRU / RNN action policies, plus
+   CNN backbones (conv/pool, and `BatchNormalization` as a per-channel affine).
    Decoder/transformer graphs are rejected structurally: no causal mask, no
    kv-cache, no autoregressive sampling. **Encoder** (bidirectional) attention
    itself is expressible as a graph — `gemm(transB=True)` QKV projections feed the
    fused `attn` op, which is one pure function of `q`/`k`/`v` over a fixed token
-   axis — but the importer does not yet map ONNX `Attention`/`MultiHeadAttention`
-   onto it, so an attention-bearing ONNX model is still refused by name.
+   axis — and the importer maps ONNX `Attention` (opset 23/25) onto it one node
+   for one, for encoder self-attention on 1-D/2-D operands. `is_causal=1`, an
+   `attn_mask` operand, `past_key`/`past_value`, the sliding windows, `softcap`
+   and GQA/MQA are refused by name. Note what this does *not* buy: a torch
+   export decomposed into MatMul/Softmax/Transpose still dies at
+   `Transpose(perm=[0,2,1,3])`, because the head axis has no place in a 2-D
+   value — export the block as the fused op instead.
 5. **Plug-in contract is the product.** Five ABCs + `register_*` + TOML, wired by
    the factory; experts never touch internals. `Plant.step(u)` is the expert's
    boundary (actuator-space or task-space, their choice).
