@@ -269,38 +269,49 @@ pub fn inv(comptime n: usize, a: []align(1) const f64) [n * n]f64 {
 /// Elementwise sine: `out[i] = sin(a[i])`. 1-D input, same-length flat output.
 pub fn sin_vec (comptime m: usize, a:[]align(1) const f64) [m]f64{
     var out: [m]f64= undefined;
-    for (0..m) |i| {
-        out[i]=std.math.sin(a[i]);
-    }
+    sin_vecInto(&out, m, a);
     return out;
+}
+
+/// [`sin_vec`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn sin_vecInto (dst: []f64, comptime m: usize, a:[]align(1) const f64) void {
+    for (0..m) |i| dst[i]=std.math.sin(a[i]);
 }
 
 /// Elementwise cosine: `out[i] = cos(a[i])`. 1-D input, same-length flat output.
 pub fn cos_vec(comptime m: usize, a:[]align(1) const f64) [m]f64{
     var out: [m]f64 = undefined;
-    for (0..m) |i| {
-        out[i]=std.math.cos(a[i]);
-    }
+    cos_vecInto(&out, m, a);
     return out;
+}
+
+/// [`cos_vec`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn cos_vecInto(dst: []f64, comptime m: usize, a:[]align(1) const f64) void {
+    for (0..m) |i| dst[i]=std.math.cos(a[i]);
 }
 
 /// Elementwise ReLU: `out[i] = max(a[i], 0)`. Shape-preserving.
 pub fn relu(comptime m:usize, a:[]align(1) const f64) [m]f64{
     var out: [m]f64=undefined;
-    for (0..m) |i| {
-        out[i]= @max(0.0,a[i]);
-    }
+    reluInto(&out, m, a);
     return out;
+}
+
+/// [`relu`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn reluInto(dst: []f64, comptime m:usize, a:[]align(1) const f64) void {
+    for (0..m) |i| dst[i]= @max(0.0,a[i]);
 }
 
 /// Elementwise exponential: `out[i] = exp(a[i])`. Shape-preserving.
 pub fn elementwise_exponential (comptime m:usize,a:[]align(1) const f64) [m]f64{
     var out: [m]f64=undefined;
-
-    for (0..m) |i| {
-        out[i]= std.math.exp(a[i]);
-    }
+    elementwise_exponentialInto(&out, m, a);
     return out;
+}
+
+/// [`elementwise_exponential`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn elementwise_exponentialInto (dst: []f64, comptime m:usize,a:[]align(1) const f64) void {
+    for (0..m) |i| dst[i]= std.math.exp(a[i]);
 }
 
 /// Integer matrix power `A^p` for an `n`x`n` row-major matrix: repeated
@@ -330,11 +341,13 @@ pub fn matrix_power (comptime n:usize, a:[]align(1) const f64, comptime p: usize
 /// Elementwise hyperbolic tangent: `out[i] = tanh(a[i])`. Shape-preserving.
 pub fn tanh (comptime m: usize, a: []align(1) const f64) [m]f64 {
     var result: [m]f64= undefined;
-
-    for (0..m) |i| {
-        result[i]= std.math.tanh(a[i]);
-    }
+    tanhInto(&result, m, a);
     return result;
+}
+
+/// [`tanh`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn tanhInto (dst: []f64, comptime m: usize, a: []align(1) const f64) void {
+    for (0..m) |i| dst[i]= std.math.tanh(a[i]);
 }
 
 /// Index of the maximum element (`np.argmax` semantics: ties resolve to the
@@ -396,15 +409,13 @@ pub fn min_axis1 (comptime rows: usize, comptime cols: usize, a: []align(1) cons
 /// `idx >= depth` every entry is 0.0 (no bounds check).
 pub fn onehot (comptime depth: usize, idx:usize) [depth]f64{
      var out: [depth]f64= undefined;
-
-     for (0..depth) |i| {
-         if (i==idx) {
-             out[i]=1.0;
-         } else {
-             out[i]=0.0;
-         }
-     }
+     onehotInto(&out, depth, idx);
      return out;
+ }
+
+/// [`onehot`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn onehotInto (dst: []f64, comptime depth: usize, idx:usize) void{
+     for (0..depth) |i| dst[i] = if (i==idx) 1.0 else 0.0;
  }
 
 
@@ -522,10 +533,13 @@ pub fn gemmInto (
 /// fixed-size stack array like every other linalg kernel.
 pub fn sigmoid(comptime m: usize, a: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
-    for (0..m) |i| {
-        out[i] = 1.0 / (1.0 + std.math.exp(-a[i]));
-    }
+    sigmoidInto(&out, m, a);
     return out;
+}
+
+/// [`sigmoid`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn sigmoidInto(dst: []f64, comptime m: usize, a: []align(1) const f64) void {
+    for (0..m) |i| dst[i] = 1.0 / (1.0 + std.math.exp(-a[i]));
 }
 
 /// Numerically-stable softmax over the last axis of a flat row-major matrix.
@@ -541,6 +555,12 @@ pub fn sigmoid(comptime m: usize, a: []align(1) const f64) [m]f64 {
 /// all-(-inf) row yields NaN, matching numpy.
 pub fn softmax_rows(comptime rows: usize, comptime cols: usize, a: []align(1) const f64) [rows * cols]f64 {
     var out: [rows * cols]f64 = undefined;
+    softmax_rowsInto(&out, rows, cols, a);
+    return out;
+}
+
+/// [`softmax_rows`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn softmax_rowsInto(dst: []f64, comptime rows: usize, comptime cols: usize, a: []align(1) const f64) void {
     for (0..rows) |i| {
         const base = i * cols;
         var m: f64 = a[base];
@@ -549,12 +569,11 @@ pub fn softmax_rows(comptime rows: usize, comptime cols: usize, a: []align(1) co
         var sum: f64 = 0.0;
         for (0..cols) |j| {
             const e = std.math.exp(a[base + j] - m);
-            out[base + j] = e;
+            dst[base + j] = e;
             sum += e;
         }
-        for (0..cols) |j| out[base + j] /= sum;
+        for (0..cols) |j| dst[base + j] /= sum;
     }
-    return out;
 }
 
 /// GELU, tanh approximation (the GPT-style ``gelu_new``):
@@ -565,13 +584,18 @@ pub fn softmax_rows(comptime rows: usize, comptime cols: usize, a: []align(1) co
 /// formula is used by ``numpy``/``torch`` (``approximate="tanh"``), so oracle
 /// parity is exact.
 pub fn gelu(comptime m: usize, a: []align(1) const f64) [m]f64 {
-    const c: f64 = std.math.sqrt(2.0 / std.math.pi); // sqrt(2/pi)
     var out: [m]f64 = undefined;
+    geluInto(&out, m, a);
+    return out;
+}
+
+/// [`gelu`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn geluInto(dst: []f64, comptime m: usize, a: []align(1) const f64) void {
+    const c: f64 = std.math.sqrt(2.0 / std.math.pi); // sqrt(2/pi)
     for (0..m) |i| {
         const x = a[i];
-        out[i] = 0.5 * x * (1.0 + std.math.tanh(c * (x + 0.044715 * std.math.pow(f64, x, 3.0))));
+        dst[i] = 0.5 * x * (1.0 + std.math.tanh(c * (x + 0.044715 * std.math.pow(f64, x, 3.0))));
     }
-    return out;
 }
 
 /// Elementwise ELU: `out[i] = a[i]` if `a[i] > 0` else `alpha *
@@ -580,11 +604,16 @@ pub fn gelu(comptime m: usize, a: []align(1) const f64) [m]f64 {
 /// node's switch arm. Shape-preserving.
 pub fn elu(comptime m: usize, comptime alpha: f64, a: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
+    eluInto(&out, m, alpha, a);
+    return out;
+}
+
+/// [`elu`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn eluInto(dst: []f64, comptime m: usize, comptime alpha: f64, a: []align(1) const f64) void {
     for (0..m) |i| {
         const x = a[i];
-        out[i] = if (x > 0.0) x else alpha * (std.math.exp(x) - 1.0);
+        dst[i] = if (x > 0.0) x else alpha * (std.math.exp(x) - 1.0);
     }
-    return out;
 }
 
 // ─── recurrent cells ──────────────────────────────────────────────────────
@@ -841,6 +870,12 @@ fn normalize_index(raw: f64, comptime len: usize) usize {
 /// bias``) so the three-way oracle (numpy / interpreter / .so) agrees.
 pub fn layernorm_rows(comptime rows:usize, comptime cols:usize, a:[]align(1) const f64, scale:[]align(1) const f64, bias:[]align(1) const f64, comptime eps:f64) [rows*cols]f64 {
     var out:[rows*cols]f64 = undefined;
+    layernorm_rowsInto(&out, rows, cols, a, scale, bias, eps);
+    return out;
+}
+
+/// [`layernorm_rows`] writing into caller-owned `dst`; see [`matmulInto`] for why.
+pub fn layernorm_rowsInto(dst:[]f64, comptime rows:usize, comptime cols:usize, a:[]align(1) const f64, scale:[]align(1) const f64, bias:[]align(1) const f64, comptime eps:f64) void {
     for (0..rows) |i| {
         //stride is the same as column lengths since matrices are row major
         // finding the mean= sum(a)/n, where n is the col size
@@ -861,10 +896,9 @@ pub fn layernorm_rows(comptime rows:usize, comptime cols:usize, a:[]align(1) con
         // normalize maths done, now time to account for scale and bias
 
         for (0..cols) |j| {
-            out[i*cols+j]=(a[i*cols+j]-mean)*rstd*scale[j]+bias[j];
+            dst[i*cols+j]=(a[i*cols+j]-mean)*rstd*scale[j]+bias[j];
         }
     }
-    return out;
 }
 
 /// Cholesky factorization of a symmetric positive-definite (n, n) row-major

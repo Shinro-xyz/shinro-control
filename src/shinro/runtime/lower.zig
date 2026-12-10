@@ -556,39 +556,33 @@ pub fn Vm(comptime Ctx: type) type {
                 },
                 .tanh => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.tanh(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.tanhInto(out, node.rows * node.cols, s);
                 },
                 .relu => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.relu(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.reluInto(out, node.rows * node.cols, s);
                 },
                 .sigmoid => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.sigmoid(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.sigmoidInto(out, node.rows * node.cols, s);
                 },
                 .softmax => {
                     // Last-axis softmax (numpy axis=-1). A 1-D node is stored as
                     // rows=n, cols=1, vec=true — treat it as a single row of
                     // length n (rows*cols), never as n rows of length 1.
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = if (node.vec)
-                        la.softmax_rows(1, node.rows, s)
+                    if (node.vec)
+                        la.softmax_rowsInto(out, 1, node.rows, s)
                     else
-                        la.softmax_rows(node.rows, node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                        la.softmax_rowsInto(out, node.rows, node.cols, s);
                 },
                 .gelu => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.gelu(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.geluInto(out, node.rows * node.cols, s);
                 },
                 .elu => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.elu(node.rows * node.cols, g.elu_alpha[node.aux], s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.eluInto(out, node.rows * node.cols, g.elu_alpha[node.aux], s);
                 },
                 // .leaky_relu — x if x >= 0 else alpha*x. No linalg kernel (no exp):
                 // alpha is baked into g.leaky_relu_alpha (aux = table index), like
@@ -622,7 +616,8 @@ pub fn Vm(comptime Ctx: type) type {
                             @compileError("layernorm: bias must have one entry per normalized feature (cols)");
                         }
                     }
-                    const r = la.layernorm_rows(
+                    la.layernorm_rowsInto(
+                        out,
                         if (node.vec) 1 else node.rows,
                         if (node.vec) node.rows else node.cols,
                         a,
@@ -630,12 +625,10 @@ pub fn Vm(comptime Ctx: type) type {
                         bias,
                         g.layernorm_eps[node.aux],
                     );
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
                 },
                 .exp => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.elementwise_exponential(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.elementwise_exponentialInto(out, node.rows * node.cols, s);
                 },
                 // .sqrt / .log — elementwise maps of the std builtins, so they need
                 // no linalg kernel (like .pow's std.math.pow). Negative sqrt / log
@@ -650,13 +643,11 @@ pub fn Vm(comptime Ctx: type) type {
                 },
                 .sin => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.sin_vec(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.sin_vecInto(out, node.rows * node.cols, s);
                 },
                 .cos => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.cos_vec(node.rows * node.cols, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.cos_vecInto(out, node.rows * node.cols, s);
                 },
                 .argmax => {
                     const s = node_input(g.nodes[0..], node, &workspace);
@@ -685,8 +676,7 @@ pub fn Vm(comptime Ctx: type) type {
                 .one_hot => {
                     const s = node_input(g.nodes[0..], node, &workspace);
                     const idx: usize = @intFromFloat(s[0]);
-                    const r = la.onehot(node.rows, idx);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    la.onehotInto(out, node.rows, idx);
                 },
                 .slice => {
                     const s = node_input(g.nodes[0..], node, &workspace);
