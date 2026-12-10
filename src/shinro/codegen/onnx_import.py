@@ -44,6 +44,11 @@ Supported ONNX surface — everything else raises ``NotImplementedError``:
   only; ``epsilon`` baked per node, a missing ``B`` emitted as an explicit zero
   feature-vector). Any other ``axis`` or a ``stash_type`` other than 1 is
   rejected loudly.
+- ``BatchNormalization`` — in inference mode it is a per-channel affine
+  (``a * x + b``) and lowers to a ``mul`` + ``add`` against a constant of the
+  channel-axis shape, so it needs no kernel. ``training_mode=1`` (batch
+  statistics, running-statistic outputs) and ``spatial=0`` are rejected loudly,
+  as is a parameter that is not a baked constant.
 - ``Gelu`` — lowered to the fused tanh-approx ``gelu`` op; ``approximate``
   must be ``"tanh"`` (the exact erf default is rejected loudly)
 - ``LSTM`` / ``GRU`` / ``RNN`` — lowered to one fused cell each, replacing the
@@ -108,6 +113,7 @@ _SUPPORTED_OPS = frozenset(
         "Gemm", "Conv", "MatMul", "Add", "Mul", "Sub", "Div", "Pow",
         "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
         "Relu", "Tanh", "Sigmoid", "Elu", "LeakyRelu", "Gelu", "Softmax", "LayerNormalization",
+        "BatchNormalization",
         "Neg", "Abs", "Exp", "Sqrt", "Log", "Mod",
         "Clip", "Constant", "Identity", "Flatten", "Reshape", "Transpose",
         "Squeeze", "Unsqueeze", "Cast", "Shape", "ConstantOfShape", "Gather", "Concat", "Slice",
@@ -183,6 +189,15 @@ _AVERAGE_POOL_OPS = frozenset({"AveragePool", "GlobalAveragePool"})
 #: Pooling ops that reduce the whole spatial extent, i.e. take their window from the
 #: input rather than from ``kernel_shape``.
 _GLOBAL_POOL_OPS = frozenset({"GlobalAveragePool", "GlobalMaxPool"})
+#: Attributes ``BatchNormalization`` may carry. In inference mode only
+#: ``epsilon`` (default 1e-5) still means anything — ``momentum`` is dead here
+#: because the running statistics are baked constants and never updated.
+#: ``training_mode`` must be 0 and the pre-opset-9 ``spatial`` flag must be 1;
+#: both are refused rather than reinterpreted, because training mode normalizes
+#: by the batch statistics and additionally emits running-statistic outputs,
+#: neither of which a pure function of its ports can represent.
+_BN_ATTRS = frozenset({"epsilon", "momentum", "spatial", "training_mode"})
+
 #: Attributes any pooling op may carry. Each op is checked against this superset and
 #: an attribute outside it is refused rather than ignored.
 _POOL_ATTRS = frozenset(
@@ -669,6 +684,8 @@ class _OnnxImporter:
             result = self.emit_softmax(self.tensor(inputs[0]), attrs)
         elif op_type == "LayerNormalization":
             result = self.emit_layernorm(inputs, attrs)
+        elif op_type == "BatchNormalization":
+            result = self.emit_batchnorm(inputs, attrs)
         elif op_type == "Gelu":
             result = self.emit_gelu(self.tensor(inputs[0]), attrs)
         elif op_type == "Elu":
@@ -1772,6 +1789,137 @@ class _OnnxImporter:
             va, vb = self.value_of(a), self.value_of(b)
             return self.const(np.fmod(va, vb) if fmod else np.mod(va, vb))
         return self.emit("mod", [a, b], fmod=fmod)
+
+    def emit_batchnorm(self, inputs: list[str], attrs: dict[str, Any]) -> int:
+        """Emit ONNX ``BatchNormalization`` as a per-channel affine.
+
+        Inference-mode BN is ``(x - mean) / sqrt(var + eps) * scale + bias``,
+        which is exactly ``a * x + b`` with ``a = scale / sqrt(var + eps)`` and
+        ``b = bias - a * mean`` per channel — so it needs neither a kernel nor
+        fusion into the preceding conv. The VM's ``mul``/``add`` already
+        broadcast the three shapes a channel axis takes here (``bcast_flat`` in
+        ``lower.zig``): a ``(C, 1)`` column over a channel-major ``(C, L)``
+        activation, a ``(1, C)`` row over the batch-1 ``(1, C)`` form, and a
+        matching vector over a ``(C,)`` port.
+
+        Folding the coefficients into a preceding conv's weights would save one
+        node and one pass, but it only applies when the producer is a conv whose
+        weight is an initializer; this form applies wherever the channel axis is
+        identifiable, and it keeps the graph readable in the manifest.
+
+        Raises:
+            NotImplementedError: On unknown attributes, ``training_mode != 0``
+                (batch statistics and running-statistic outputs have no compiled
+                representation), the pre-opset-9 ``spatial=0`` form, or a
+                parameter that is not a baked constant.
+            ValueError: On an input arity other than 5, per-channel parameter
+                lengths that disagree, a variance that makes
+                ``sqrt(var + eps)`` undefined, or an activation with no
+                identifiable channel axis.
+        """
+        unknown = set(attrs) - _BN_ATTRS
+        if unknown:
+            raise NotImplementedError(
+                f"ONNX BatchNormalization carries unsupported attribute(s): {sorted(unknown)}"
+            )
+        if int(attrs.get("training_mode", 0)) != 0:
+            raise NotImplementedError(
+                f"ONNX BatchNormalization training_mode={attrs['training_mode']} is not supported: training "
+                "mode normalizes by the batch statistics and emits running-mean/running-var outputs, and the "
+                "compiled graph is a pure function of its ports with no state to update. Export in eval mode."
+            )
+        if int(attrs.get("spatial", 1)) != 1:
+            raise NotImplementedError(
+                "ONNX BatchNormalization spatial=0 (the pre-opset-9 per-activation statistics form) is not supported"
+            )
+        if len(inputs) != 5:
+            raise ValueError(
+                f"ONNX BatchNormalization must have 5 inputs (X, scale, B, mean, var); got {len(inputs)}"
+            )
+        x_name = inputs[0]
+        x_id = self.tensor(x_name)
+        eps = float(attrs.get("epsilon", 1e-5))
+        scale = self._bn_param(inputs[1], "scale")
+        bias = self._bn_param(inputs[2], "B")
+        mean = self._bn_param(inputs[3], "mean")
+        var = self._bn_param(inputs[4], "var")
+        lengths = {"scale": scale.size, "B": bias.size, "mean": mean.size, "var": var.size}
+        if len(set(lengths.values())) != 1:
+            raise ValueError(
+                f"ONNX BatchNormalization parameters must all have one entry per channel; got {lengths}"
+            )
+        channels = scale.size
+        denom = var + eps
+        if not np.all(np.isfinite(denom)) or np.any(denom <= 0.0):
+            raise ValueError(
+                "ONNX BatchNormalization var + epsilon must be positive and finite; "
+                f"the baking constant gives min {float(np.min(denom)):.3e}"
+            )
+        a = scale / np.sqrt(denom)
+        b = bias - a * mean
+        cshape = self._channel_axis(x_id, x_name, channels)
+        scaled = self.emit("mul", [x_id, self.const(a.reshape(cshape))])
+        return self.emit("add", [scaled, self.const(b.reshape(cshape))])
+
+    def _bn_param(self, name: str, label: str) -> np.ndarray:
+        """Read one ``BatchNormalization`` parameter, requiring a baked constant.
+
+        Raises:
+            NotImplementedError: If the tensor is not import-time constant — the
+                per-channel coefficients are folded at import time, so a
+                computed parameter has no place to go.
+        """
+        node_id = self.tensor(name)
+        if self.g.nodes[node_id].op != "const":
+            raise NotImplementedError(
+                f"ONNX BatchNormalization {label} tensor {name!r} is not a constant; its parameters are "
+                "folded into per-channel coefficients at import time"
+            )
+        return np.asarray(self.value_of(node_id), dtype=np.float64).ravel()
+
+    def _channel_axis(self, x_id: int, x_name: str, channels: int) -> tuple[int, ...]:
+        """Resolve the constant shape that broadcasts a per-channel vector.
+
+        ONNX places the channel axis at position 1, but the VM's bound view of an
+        image is channel-major ``(C, H*W)`` — the split conv and pool declare —
+        so the declaration and the recorded spatial extent decide between the
+        column form and the row form. A ``(C,)`` port takes the vector as-is;
+        reshaping it to ``(C, 1)`` there would broadcast to ``(C, C)``.
+
+        Raises:
+            ValueError: If the activation has no axis of length ``channels``.
+        """
+        shape = tuple(self.value_of(x_id).shape)
+        if len(shape) == 1:
+            if shape[0] != channels:
+                raise ValueError(
+                    f"ONNX BatchNormalization has {channels} per-channel parameters but the activation is "
+                    f"{shape}; a flat activation must have one entry per channel"
+                )
+            return (channels,)
+        if len(shape) != 2:
+            raise ValueError(
+                f"ONNX BatchNormalization on a rank-{len(shape)} activation {shape} is not supported "
+                "(the VM is 1-D/2-D)"
+            )
+        rows, cols = shape
+        declared = self.declared_shapes.get(x_name)
+        # A recorded spatial extent, or a declared rank of 3+, means this is an
+        # image the VM collapsed to channel-major (C, H*W); ONNX's axis-1 reading
+        # would put the same count in a different place.
+        image = x_id in self.spatial or (declared is not None and len(declared) >= 3)
+        if image and rows == channels:
+            return (channels, 1)
+        if rows == 1 and cols == channels:
+            return (1, channels)
+        if cols == channels and rows != channels:
+            return (1, channels)
+        if rows == channels:
+            return (channels, 1)
+        raise ValueError(
+            f"ONNX BatchNormalization has {channels} per-channel parameters but the activation is {shape}; "
+            "neither axis has that length, so the channel axis is not identifiable"
+        )
 
     def emit_layernorm(self, inputs: list[str], attrs: dict[str, Any]) -> int:
         """Emit the fused ``layernorm`` op for ONNX ``LayerNormalization``.
