@@ -3511,3 +3511,105 @@ class TestGraphPortContract:
             interpret(plain.graph, {"state": x})["u"],
             interpret(explicit.graph, {"state": x})["u"],
         )
+
+
+class TestGraphImagePortExtents:
+    """A graph-mode image port remembers (C, H, W) where the port itself is flat.
+
+    Regression for c31d8bf. A port is flat, and a flat frame has forgotten which
+    axis is which: (1, C, 6, 4) and (1, C, 4, 6) are both C*24 values. The policy
+    path records the declared extents of an observation, but ``mode = "graph"``
+    bound its ports and stopped there — so the first conv over a vision module's
+    image port refused with *"needs the activation's height and width, and
+    (3, 24) carries only their product"*. The declaration is the only place that
+    still says which axis is the height.
+
+    The frame is non-square on purpose: (6, 4) and (4, 6) carry the same product,
+    so only reading the declaration itself passes the reference comparison.
+    """
+
+    def test_a_conv_over_a_graph_image_port_matches_the_reference(self, tmp_path):
+        from onnx import helper
+        from onnx.reference import ReferenceEvaluator
+
+        rng = np.random.default_rng(0)
+        w = rng.normal(size=(2, 3, 3, 3)).astype(np.float32)
+        b = rng.normal(size=(2,)).astype(np.float32)
+        path = _save(
+            [
+                helper.make_node("Conv", ["image", "w", "b"], ["c"], pads=[1, 1, 1, 1]),
+                helper.make_node("Reshape", ["c", "flat"], ["y"]),
+            ],
+            [_vi("image", [1, 3, 6, 4])],
+            [_vi("y", [1, 48])],
+            [_init("w", w), _init("b", b), _int_init("flat", [1, -1])],
+            tmp_path,
+        )
+        # Before c31d8bf this raised NotImplementedError at the Conv: no extents.
+        cg = import_onnx_policy(path, ports_cfg={"mode": "graph"})
+        assert cg.inputs == ["image"] and cg.outputs == ["y"]
+        assert "conv" in _op_names(cg)
+
+        frame = rng.normal(size=(3, 6, 4))
+        got = np.asarray(interpret(cg.graph, {"image": frame.ravel()})["y"]).ravel()
+        outs = ReferenceEvaluator(onnx.load(path)).run(None, {"image": frame[None].astype(np.float32)})
+        want = np.asarray(cast(list, outs)[0], dtype=np.float64).ravel()
+        assert got.shape == (48,)
+        np.testing.assert_allclose(got, want, atol=1e-5)
+
+
+class TestBatchOneAxisSwap:
+    """A batch-1 axis swap is the VM's 2-D transpose, not a missing rank-3 op.
+
+    Regression for c31d8bf. ``flatten(2).transpose(1, 2)`` after a patch
+    embedding exports as ``perm=[0, 2, 1]`` on ``(1, S, D)``; with the leading
+    axis carrying a single batch element, the perm restricted to the axes that
+    carry data is ``[1, 0]`` — a plain matrix transpose, which the VM has. It was
+    refused as *"the VM has no rank-3 transpose"* before the code asked what the
+    perm does to the real axes. Accepted only when the bound value really is the
+    declared layout with its singletons dropped, so a perm over a value that was
+    already reshaped still refuses — that guard is the second test.
+    """
+
+    S, D = 3, 4
+
+    def _swap_model(self, tmp_path):
+        """state -> (1, S, D) -> transpose [0, 2, 1] -> flat, the export idiom."""
+        from onnx import helper
+
+        return _save(
+            [
+                helper.make_node("Reshape", ["state", "shape_r"], ["r"]),
+                helper.make_node("Transpose", ["r"], ["t"], perm=[0, 2, 1]),
+                helper.make_node("Reshape", ["t", "shape_y"], ["y"]),
+            ],
+            [_vi("state", [None, self.S * self.D])],
+            [_vi("y", [1, self.S * self.D])],
+            [_int_init("shape_r", [1, self.S, self.D]), _int_init("shape_y", [1, -1])],
+            tmp_path,
+        )
+
+    def test_the_swap_transposes_the_matrix(self, tmp_path):
+        path = self._swap_model(tmp_path)
+        # Before c31d8bf this raised NotImplementedError: "no rank-3 transpose".
+        cg = import_onnx_policy(path)
+        assert "transpose" in _op_names(cg)
+        x = np.arange(self.S * self.D, dtype=np.float64)
+        # Reshape and transpose move no data, so the result is bit-exact:
+        # the (S, D) matrix read by rows is written by columns.
+        np.testing.assert_allclose(_run(cg, x), x.reshape(self.S, self.D).T.ravel(), rtol=0, atol=0)
+
+    def test_three_real_axes_are_still_refused(self, tmp_path):
+        """The swap is not a loophole: a perm over three real axes is data movement."""
+        from onnx import helper
+
+        s1, s2, s3 = 2, 3, 4
+        path = _save(
+            [helper.make_node("Transpose", ["state"], ["y"], perm=[2, 0, 1])],
+            [_vi("state", [s1, s2, s3])],
+            [_vi("y", [None, s1 * s2 * s3])],
+            [],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="reorders real axes"):
+            import_onnx_policy(path)
