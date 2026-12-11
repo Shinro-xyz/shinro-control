@@ -7,7 +7,7 @@ build tiny models with ``onnx.helper`` and assert the *translated* graph runs
 covered separately in ``tests/test_zig_lowering.py``.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -2890,3 +2890,624 @@ class TestDeclaredShapeClass:
         cg = import_onnx_policy(path, obs_cfg={"state_keys": list(range(24))})
         x = np.arange(1.0, 25.0)
         np.testing.assert_allclose(_run(cg, x).ravel(), x, atol=1e-12)
+
+
+class TestBatchNorm:
+    """ONNX ``BatchNormalization`` (inference mode) -> a per-channel affine.
+
+    ``(x - mean) / sqrt(var + eps) * scale + bias`` is exactly ``a * x + b``, so
+    the op needs no kernel: the VM's ``mul``/``add`` already broadcast a
+    ``(C, 1)`` column over a channel-major ``(C, H*W)`` activation. These tests
+    pin the arithmetic against ``onnx.reference``, that the ``(H, W)`` split
+    survives the affine (the conv *after* the BN is the real assertion, since a
+    conv cannot be emitted without it), and the refusals.
+    """
+
+    C_IN, C_OUT, S = 3, 4, 8
+
+    def _conv_bn_conv(self, tmp_path, **bn_attrs):
+        """Conv -> BN -> Conv -> Flatten, weights fixed by a seeded rng."""
+        from onnx import helper
+
+        rng = np.random.default_rng(0)
+        c, co, s = self.C_IN, self.C_OUT, self.S
+        nodes = [
+            helper.make_node("Conv", ["obs", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+            helper.make_node(
+                "BatchNormalization",
+                ["c1", "bn_scale", "bn_b", "bn_mean", "bn_var"],
+                ["n1"],
+                epsilon=1e-5,
+                **bn_attrs,
+            ),
+            helper.make_node("Conv", ["n1", "w2", "b2"], ["c2"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+            helper.make_node("Flatten", ["c2"], ["out"], axis=1),
+        ]
+        inits = [
+            _init("w1", rng.normal(size=(c, c, 3, 3)) * 0.2),
+            _init("b1", rng.normal(size=c) * 0.1),
+            _init("w2", rng.normal(size=(co, c, 3, 3)) * 0.2),
+            _init("b2", rng.normal(size=co) * 0.1),
+            _init("bn_scale", rng.uniform(0.5, 1.5, c)),
+            _init("bn_b", rng.normal(size=c)),
+            _init("bn_mean", rng.normal(size=c)),
+            _init("bn_var", rng.uniform(0.5, 2.0, c)),
+        ]
+        path = _save(
+            nodes,
+            [_vi("obs", [1, c, s, s])],
+            [_vi("out", [co * s * s])],
+            inits,
+            tmp_path,
+            opset=17,
+        )
+        return path, (1, c, s, s), c * s * s
+
+    def test_matches_onnx_reference(self, tmp_path):
+        from onnx.reference import ReferenceEvaluator
+
+        path, in_shape, n_x = self._conv_bn_conv(tmp_path)
+        cg = import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+        x = np.random.default_rng(1).normal(size=(n_x,))
+        got = _run(cg, x)
+        # run() is annotated Union[List, Dict]; output_names=None always returns the list.
+        outs = ReferenceEvaluator(onnx.load(path)).run(None, {"obs": x.reshape(in_shape).astype(np.float32)})
+        ref = cast(list, outs)[0]
+        # The reference computes in f32, this importer in f64: ~1e-7 is the
+        # float32 quantisation of the conv weights, not an arithmetic error.
+        np.testing.assert_allclose(got, np.asarray(ref, dtype=np.float64).reshape(-1), rtol=1e-5, atol=1e-5)
+
+    def test_spatial_split_survives_the_affine(self, tmp_path):
+        path, _, _ = self._conv_bn_conv(tmp_path)
+        cg = import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+        ops = _op_names(cg)
+        # The second conv is the assertion: it can only be emitted if the (H, W)
+        # extents recorded before the BN are still attached after the mul/add.
+        assert ops.count("conv") == 2
+        assert "mul" in ops and "add" in ops
+
+    def test_batch1_row_form(self, tmp_path):
+        """A ``(1, C)`` activation takes the row broadcast, not the column one."""
+        from onnx import helper
+        from onnx.reference import ReferenceEvaluator
+
+        c = 6
+        rng = np.random.default_rng(2)
+        nodes = [
+            helper.make_node("Gemm", ["obs", "gw", "gb"], ["g"], transB=1),
+            helper.make_node("BatchNormalization", ["g", "bs", "bb", "bm", "bv"], ["n"], epsilon=1e-3),
+            helper.make_node("Reshape", ["n", "shape_flat"], ["out"]),
+        ]
+        inits = [
+            _init("gw", rng.normal(size=(c, c)) * 0.3),
+            _init("gb", rng.normal(size=c) * 0.1),
+            _init("bs", rng.uniform(0.5, 1.5, c)),
+            _init("bb", rng.normal(size=c)),
+            _init("bm", rng.normal(size=c)),
+            _init("bv", rng.uniform(0.5, 2.0, c)),
+            _int_init("shape_flat", [c]),
+        ]
+        path = _save(nodes, [_vi("obs", [1, c])], [_vi("out", [c])], inits, tmp_path, opset=17)
+        cg = import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+        x = rng.normal(size=(c,))
+        got = _run(cg, x)
+        outs = ReferenceEvaluator(onnx.load(path)).run(None, {"obs": x.reshape(1, c).astype(np.float32)})
+        ref = cast(list, outs)[0]
+        np.testing.assert_allclose(got, np.asarray(ref, dtype=np.float64).reshape(-1), rtol=1e-5, atol=1e-5)
+
+    def test_training_mode_is_refused(self, tmp_path):
+        path, _, _ = self._conv_bn_conv(tmp_path, training_mode=1)
+        with pytest.raises(NotImplementedError, match="training_mode"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+    def test_non_constant_parameter_is_refused(self, tmp_path):
+        """A computed scale has no import-time coefficient to bake."""
+        from onnx import helper
+
+        c = 3
+        nodes = [
+            helper.make_node("Mul", ["obs", "two"], ["computed_scale"]),
+            helper.make_node(
+                "BatchNormalization", ["obs", "computed_scale", "bb", "bm", "bv"], ["out"], epsilon=1e-5
+            ),
+        ]
+        inits = [
+            _init("two", 2.0),
+            _init("bb", np.zeros(c)),
+            _init("bm", np.zeros(c)),
+            _init("bv", np.ones(c)),
+        ]
+        path = _save(nodes, [_vi("obs", [1, c])], [_vi("out", [1, c])], inits, tmp_path, opset=17)
+        with pytest.raises(NotImplementedError, match="is not a constant"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+    def test_variance_must_keep_the_sqrt_real(self, tmp_path):
+        from onnx import helper
+
+        c = 3
+        path = _save(
+            [helper.make_node("BatchNormalization", ["obs", "bs", "bb", "bm", "bv"], ["out"], epsilon=1e-5)],
+            [_vi("obs", [1, c])],
+            [_vi("out", [1, c])],
+            [
+                _init("bs", np.ones(c)),
+                _init("bb", np.zeros(c)),
+                _init("bm", np.zeros(c)),
+                _init("bv", -2.0 * np.ones(c)),
+            ],
+            tmp_path,
+            opset=17,
+        )
+        with pytest.raises(ValueError, match="positive and finite"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+
+class TestAttention:
+    """ONNX ``Attention`` -> the fused encoder ``attn`` op, one node for one.
+
+    The standard op's operands are already the projected Q/K/V, so the mapping
+    carries no arithmetic of its own: ``q_num_heads`` becomes the kernel's
+    ``heads``, the token count its ``seq_len``, and an absent ``scale`` its
+    ``1/sqrt(head_dim)`` sentinel. The oracle here is an independent numpy
+    multi-head implementation, not ``onnx.reference``: the point is to check the
+    fused op against the formula, not against another reading of the same file.
+    """
+
+    S, D, H = 5, 8, 2
+
+    def _qkv_attention(self, tmp_path, **attn_attrs):
+        from onnx import helper
+
+        s, d = self.S, self.D
+        rng = np.random.default_rng(0)
+        # float32, because that is what the initializer round-trip keeps: the
+        # reference below must see the same values the graph does.
+        weights = [(rng.normal(size=(d, d)) * 0.4).astype(np.float32) for _ in range(3)]
+        nodes = [
+            helper.make_node("Reshape", ["obs", "shape_sd"], ["x2"]),
+            helper.make_node("MatMul", ["x2", "w0"], ["q"]),
+            helper.make_node("MatMul", ["x2", "w1"], ["k"]),
+            helper.make_node("MatMul", ["x2", "w2"], ["v"]),
+            helper.make_node("Attention", ["q", "k", "v"], ["y"], **attn_attrs),
+            helper.make_node("Reshape", ["y", "shape_flat"], ["out"]),
+        ]
+        inits = [
+            *(_init(f"w{i}", w) for i, w in enumerate(weights)),
+            _int_init("shape_sd", [s, d]),
+            _int_init("shape_flat", [s * d]),
+        ]
+        path = _save(nodes, [_vi("obs", [1, s * d])], [_vi("out", [s * d])], inits, tmp_path, opset=23)
+        return path, weights
+
+    def _reference(self, x, weights, scale):
+        """Independent numpy multi-head attention: (S, H*head_dim) in and out."""
+        s, h, d = self.S, self.H, self.D
+        x2 = np.asarray(x, dtype=np.float64).reshape(s, d)
+
+        def heads(t):
+            return t.reshape(s, h, d // h).transpose(1, 0, 2)
+
+        q, k, v = (heads(x2 @ np.asarray(w, dtype=np.float64)) for w in weights)
+        scores = scale * (q @ np.swapaxes(k, 1, 2))
+        scores -= scores.max(axis=-1, keepdims=True)
+        p = np.exp(scores)
+        p /= p.sum(axis=-1, keepdims=True)
+        return (p @ v).transpose(1, 0, 2).reshape(s, d).reshape(-1)
+
+    def test_matches_multi_head_reference(self, tmp_path):
+        path, weights = self._qkv_attention(tmp_path, q_num_heads=self.H)
+        cg = import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+        assert _op_names(cg).count("attn") == 1
+        x = np.random.default_rng(1).normal(size=(self.S * self.D,))
+        want = self._reference(x, weights, 1.0 / np.sqrt(self.D // self.H))
+        np.testing.assert_allclose(_run(cg, x), want, rtol=1e-12, atol=1e-12)
+
+    def test_scale_attribute_is_honoured(self, tmp_path):
+        path, weights = self._qkv_attention(tmp_path, q_num_heads=self.H, scale=0.5)
+        cg = import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+        x = np.random.default_rng(1).normal(size=(self.S * self.D,))
+        np.testing.assert_allclose(_run(cg, x), self._reference(x, weights, 0.5), rtol=1e-12, atol=1e-12)
+
+    def test_is_causal_is_refused(self, tmp_path):
+        path, _ = self._qkv_attention(tmp_path, q_num_heads=self.H, is_causal=1)
+        with pytest.raises(NotImplementedError, match="is_causal"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+    def test_gqa_is_refused(self, tmp_path):
+        path, _ = self._qkv_attention(tmp_path, q_num_heads=self.H, kv_num_heads=1)
+        with pytest.raises(NotImplementedError, match="GQA/MQA"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+    def test_attn_mask_operand_is_refused(self, tmp_path):
+        from onnx import helper
+
+        # The fused kernel has no mask port, so the operand itself is the
+        # refusal — a mask silently dropped would change the answer.
+        path = _save(
+            [helper.make_node("Attention", ["obs", "obs", "obs", "mask"], ["out"], q_num_heads=self.H)],
+            [_vi("obs", [1, self.S * self.D])],
+            [_vi("out", [1, self.S * self.D])],
+            [_init("mask", np.ones((self.S, self.S)))],
+            tmp_path,
+            opset=23,
+        )
+        with pytest.raises(NotImplementedError, match="only encoder self-attention"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+    def test_missing_q_num_heads_is_refused(self, tmp_path):
+        path, _ = self._qkv_attention(tmp_path)
+        with pytest.raises(ValueError, match="q_num_heads"):
+            import_onnx_policy(path, action_cfg={"action_space": "continuous", "deterministic": True})
+
+
+class TestRankAwareTranspose:
+    """A perm is judged against the ONNX declaration, not the collapsed value.
+
+    The VM is 2-D, so the bound value has lost the leading singleton axes the
+    perm counts. Judging from the value alone cannot tell a harmless singleton
+    slide from a real transpose, and padding it by position *invents* axes the
+    file never had. The declaration is the layout the perm is written in.
+    """
+
+    S, D = 5, 8
+
+    def test_batch_first_singleton_slide_is_a_noop(self, tmp_path):
+        """(1,S,D) -> (S,1,D), the transposition every torch attention export makes at B=1."""
+        from onnx import helper
+
+        path = _save(
+            [
+                helper.make_node("Transpose", ["state"], ["t"], perm=[1, 0, 2]),
+                helper.make_node("Reshape", ["t", "shape_flat"], ["y"]),
+            ],
+            [_vi("state", [1, self.S, self.D])],
+            [_vi("y", [1, self.S * self.D])],
+            [_int_init("shape_flat", [1, self.S * self.D])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        assert "transpose" not in _op_names(cg)
+        x = np.arange(self.S * self.D, dtype=np.float64)
+        np.testing.assert_allclose(_run(cg, x), x, rtol=0)
+
+    def test_head_permutation_is_refused_as_data_movement(self, tmp_path):
+        """Moving the head axis in front of the token axis reorders real data."""
+        from onnx import helper
+
+        s, d, h = self.S, self.D, 2
+        path = _save(
+            [
+                helper.make_node("Reshape", ["state", "shape"], ["r"]),
+                helper.make_node("Transpose", ["r"], ["y"], perm=[0, 2, 1, 3]),
+            ],
+            [_vi("state", [1, s, d])],
+            [_vi("y", [1, h, s, d // h])],
+            [_int_init("shape", [1, s, h, d // h])],
+            tmp_path,
+        )
+        with pytest.raises(NotImplementedError, match="reorders real axes"):
+            import_onnx_policy(path)
+
+
+class TestRankNReshape:
+    """A Reshape target above rank 2 reaches the VM's 2-D form without losing data.
+
+    Shape-only ops never move data, so an interior size-1 axis can be dropped
+    exactly — but only while the shape is still rank 4+, because dropping one
+    earlier would eat a 1-channel image's channel axis.
+    """
+
+    S, D = 5, 8
+
+    def test_interior_singleton_folds_to_2d(self, tmp_path):
+        """(S,1,3,D): torch's packed-QKV split, whose flat order is untouched."""
+        from onnx import helper
+        from onnx.reference import ReferenceEvaluator
+
+        s, d = self.S, self.D
+        path = _save(
+            [
+                helper.make_node("Reshape", ["state", "shape"], ["r"]),
+                helper.make_node("Reshape", ["r", "shape_flat"], ["y"]),
+            ],
+            [_vi("state", [1, s, 3 * d])],
+            [_vi("y", [1, s * 3 * d])],
+            [_int_init("shape", [s, 1, 3, d]), _int_init("shape_flat", [1, s * 3 * d])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        x = np.arange(s * 3 * d, dtype=np.float64)
+        outs = ReferenceEvaluator(onnx.load(path)).run(None, {"state": x.reshape(1, s, 3 * d).astype(np.float32)})
+        ref = cast(list, outs)[0]
+        np.testing.assert_allclose(_run(cg, x), np.asarray(ref, dtype=np.float64).reshape(-1), rtol=1e-6)
+
+    def test_one_channel_image_keeps_its_channel_axis(self, tmp_path):
+        """(1,1,H,W) is (C,H,W) with C=1: collapsing it would move H into the channels."""
+        from onnx import helper
+
+        path = _save(
+            [
+                helper.make_node("Reshape", ["state", "shape"], ["r"]),
+                helper.make_node(
+                    "Conv", ["r", "w"], ["y"], kernel_shape=[2, 2], group=1
+                ),
+            ],
+            [_vi("state", [1, 6, 6])],
+            [_vi("y", [1, 1, 5, 5])],
+            [_int_init("shape", [1, 1, 6, 6]), _init("w", np.ones((1, 1, 2, 2)))],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        assert "conv" in _op_names(cg)
+
+
+class TestPackedQkvSplit:
+    """torch's single in_proj_weight splits with reshape -> 5-D transpose -> Gathers.
+
+    The transpose moves real data, so it can never be a layout no-op — but the
+    split is three column blocks of the same product, which column-sliced weights
+    reproduce exactly. The rewrite has to fire before the chain is emitted: its
+    middle node refuses on its own, so waiting for the Gather that ends it would
+    never be reached.
+    """
+
+    S, IN, N, D = 3, 2, 3, 2
+
+    def _model(self, tmp_path):
+        from onnx import helper
+
+        s, i, n, d = self.S, self.IN, self.N, self.D
+        nodes = [
+            helper.make_node("Reshape", ["state", "shape_in"], ["x2"]),
+            helper.make_node("MatMul", ["x2", "w"], ["linear"]),
+            helper.make_node("Add", ["linear", "bias"], ["packed"]),
+            helper.make_node("Reshape", ["packed", "shape4"], ["r"]),
+            helper.make_node("Unsqueeze", ["r", "axes"], ["u"]),
+            helper.make_node("Transpose", ["u"], ["t"], perm=[3, 1, 2, 0, 4]),
+            helper.make_node("Squeeze", ["t", "sq_axes"], ["sq"]),
+            helper.make_node("Gather", ["sq", "i0"], ["g0"], axis=0),
+            helper.make_node("Gather", ["sq", "i1"], ["g1"], axis=0),
+            helper.make_node("Gather", ["sq", "i2"], ["g2"], axis=0),
+            helper.make_node("Add", ["g0", "g1"], ["a0"]),
+            helper.make_node("Add", ["a0", "g2"], ["a1"]),
+            helper.make_node("Reshape", ["a1", "shape_flat"], ["y"]),
+        ]
+        inits = [
+            _init("w", np.random.default_rng(0).normal(size=(i, n * d))),
+            _init("bias", np.random.default_rng(1).normal(size=(n * d,))),
+            _int_init("shape_in", [s, i]),
+            _int_init("shape4", [s, 1, n, d]),
+            _int_init("axes", [0]),
+            _int_init("sq_axes", [2, 3]),
+            _int_init("i0", [0]),
+            _int_init("i1", [1]),
+            _int_init("i2", [2]),
+            _int_init("shape_flat", [1, s * d]),
+        ]
+        return _save(
+            nodes,
+            [_vi("state", [1, s * i])],
+            [_vi("y", [1, s * d])],
+            inits,
+            tmp_path,
+        )
+
+    def test_split_imports_and_matches_the_reference(self, tmp_path):
+        from onnx.reference import ReferenceEvaluator
+
+        path = self._model(tmp_path)
+        cg = import_onnx_policy(path)
+        ops = _op_names(cg)
+        # Three sliced projections replace the one packed one.
+        assert ops.count("matmul") == 3
+        x = np.random.default_rng(1).normal(size=self.S * self.IN)
+        outs = ReferenceEvaluator(onnx.load(path)).run(None, {"state": x.reshape(1, self.S * self.IN).astype(np.float32)})
+        ref = cast(list, outs)[0]
+        np.testing.assert_allclose(_run(cg, x), np.asarray(ref, dtype=np.float64).reshape(-1), rtol=1e-5, atol=1e-5)
+
+    def test_a_non_split_gather_is_left_alone(self, tmp_path):
+        """One sibling with a constant index is not enough to claim the chain."""
+        from onnx import helper
+
+        path = _save(
+            [
+                helper.make_node("Reshape", ["state", "shape_in"], ["x2"]),
+                helper.make_node("MatMul", ["x2", "w"], ["linear"]),
+                helper.make_node("Reshape", ["linear", "shape"], ["r"]),
+                helper.make_node("Gather", ["r", "i0"], ["y"], axis=0),
+            ],
+            [_vi("state", [1, 6])],
+            [_vi("y", [1, 3])],
+            [
+                _init("w", np.eye(3)),
+                _int_init("shape_in", [2, 3]),
+                _int_init("shape", [2, 3]),
+                _int_init("i0", [0]),
+            ],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path)
+        assert _op_names(cg).count("matmul") == 1
+
+
+class TestAttentionHeadMajorOperands:
+    """opset 23 takes Q/K/V head-major; the fused op takes them token-major.
+
+    The exporter's reshape -> Transpose[1,0,2] -> reshape restates a layout rather
+    than moving values, so it is aliased away and the op reads the token-major
+    tensor the chain started from. `q_num_heads` is optional in the spec (it is
+    only used with 3-D operands), so the 4-D form names the count on axis 1.
+    """
+
+    S, D, H = 4, 8, 2
+
+    def _model(self, tmp_path):
+        from onnx import helper
+
+        s, d, h = self.S, self.D, self.H
+        nodes = []
+
+        def chain(tag, src):
+            nodes.append(helper.make_node("Reshape", [src, "shape_inner"], [f"r_{tag}"]))
+            nodes.append(helper.make_node("Transpose", [f"r_{tag}"], [f"t_{tag}"], perm=[1, 0, 2]))
+            nodes.append(helper.make_node("Reshape", [f"t_{tag}", "shape_outer"], [f"f_{tag}"]))
+            return f"f_{tag}"
+
+        q = chain("q", "state")
+        k = chain("k", "state")
+        v = chain("v", "state")
+        nodes.append(helper.make_node("Attention", [q, k, v], ["attn_out"]))
+        nodes.append(helper.make_node("Transpose", ["attn_out"], ["t_out"], perm=[2, 0, 1, 3]))
+        nodes.append(helper.make_node("Reshape", ["t_out", "shape_flat"], ["y"]))
+        return _save(
+            nodes,
+            [_vi("state", [1, s, d])],
+            [_vi("y", [1, s * d])],
+            [
+                _int_init("shape_inner", [s, h, d // h]),
+                _int_init("shape_outer", [1, h, s, d // h]),
+                _int_init("shape_flat", [1, s * d]),
+            ],
+            tmp_path,
+            opset=23,
+        )
+
+    def test_imports_and_matches_the_reference(self, tmp_path):
+        from onnx.reference import ReferenceEvaluator
+
+        path = self._model(tmp_path)
+        cg = import_onnx_policy(path)
+        ops = _op_names(cg)
+        assert ops.count("attn") == 1
+        assert "transpose" not in ops  # the head-major restatement is gone
+        x = np.random.default_rng(2).normal(size=self.S * self.D)
+        outs = ReferenceEvaluator(onnx.load(path)).run(None, {"state": x.reshape(1, self.S, self.D).astype(np.float32)})
+        ref = cast(list, outs)[0]
+        np.testing.assert_allclose(_run(cg, x), np.asarray(ref, dtype=np.float64).reshape(-1), rtol=1e-5, atol=1e-5)
+
+    def test_head_count_must_be_derivable(self, tmp_path):
+        """No q_num_heads and no 4-D Q: the head count is unknowable, so refuse."""
+        from onnx import helper
+
+        s, d = self.S, self.D
+        path = _save(
+            [helper.make_node("Attention", ["q", "q", "q"], ["y"])],
+            [_vi("q", [s, d])],
+            [_vi("y", [s, d])],
+            [],
+            tmp_path,
+            opset=23,
+        )
+        with pytest.raises(ValueError, match="q_num_heads"):
+            import_onnx_policy(path)
+
+
+class TestGraphPortContract:
+    """`ports.mode = "graph"` makes the ONNX graph itself the port contract.
+
+    No observation encoder, no action space, no `epsilon` port: every graph
+    input becomes an input port named after its tensor and every declared output
+    an output port of the same name. This is the seam for a module that is not a
+    policy — a transformer block, an encoder/decoder pair — where a `state` and a
+    `u` port would be fiction.
+    """
+
+    def _two_output_model(self, tmp_path):
+        from onnx import helper
+
+        nodes = [
+            helper.make_node("MatMul", ["state", "w"], ["y1"]),
+            helper.make_node("Add", ["y1", "b"], ["y2"]),
+        ]
+        return _save(
+            nodes,
+            [_vi("state", [1, 4])],
+            [_vi("y1", [1, 4]), _vi("y2", [1, 4])],
+            [_init("w", np.eye(4)), _init("b", np.ones(4))],
+            tmp_path,
+        )
+
+    def test_the_graphs_own_ports_are_the_contract(self, tmp_path):
+        path = self._two_output_model(tmp_path)
+        cg = import_onnx_policy(path, ports_cfg={"mode": "graph"})
+        assert cg.inputs == ["state"]
+        assert cg.outputs == ["y1", "y2"]
+        assert cg.state_inputs == [] and cg.state_outputs == []
+        # No action seam: no scale/bias, no one-hot, no noise port.
+        assert "epsilon" not in cg.inputs
+        out = interpret(cg.graph, {"state": np.arange(4.0)})
+        np.testing.assert_allclose(out["y2"], np.arange(4.0) + 1.0)
+
+    def test_a_single_output_can_be_selected(self, tmp_path):
+        path = self._two_output_model(tmp_path)
+        cg = import_onnx_policy(path, ports_cfg={"mode": "graph", "outputs": ["y1"]})
+        assert cg.outputs == ["y1"]
+        assert set(interpret(cg.graph, {"state": np.arange(4.0)})) == {"y1"}
+
+    def test_a_rank_2_output_is_flattened_into_the_port(self, tmp_path):
+        from onnx import helper
+
+        path = _save(
+            [
+                helper.make_node("MatMul", ["state", "w"], ["m"]),
+                helper.make_node("Reshape", ["m", "shape"], ["y"]),
+            ],
+            [_vi("state", [1, 6])],
+            [_vi("y", [2, 3])],
+            [_init("w", np.eye(6)), _int_init("shape", [2, 3])],
+            tmp_path,
+        )
+        cg = import_onnx_policy(path, ports_cfg={"mode": "graph"})
+        assert np.asarray(interpret(cg.graph, {"state": np.arange(6.0)})["y"]).shape == (6,)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"obs_cfg": {"normalize": True}}, "observation encoder has no meaning"),
+            ({"action_cfg": {"action_space": "discrete"}}, "action space has no meaning"),
+            ({"output_name": "y1"}, "output_name"),
+        ],
+    )
+    def test_the_policy_seam_is_refused_rather_than_ignored(self, tmp_path, kwargs, match):
+        path = self._two_output_model(tmp_path)
+        with pytest.raises((ValueError, NotImplementedError), match=match):
+            import_onnx_policy(path, ports_cfg={"mode": "graph"}, **kwargs)
+
+    @pytest.mark.parametrize(
+        ("ports_cfg", "match"),
+        [
+            ({"mode": "policyish"}, "ports.mode must be one of"),
+            ({"mode": "graph", "portz": 1}, "ports has unknown key"),
+            ({"mode": "graph", "outputs": ["nope"]}, "does not declare"),
+            ({"outputs": ["y1"]}, "only the graph mode has"),
+        ],
+    )
+    def test_bad_port_config_is_named(self, tmp_path, ports_cfg, match):
+        path = self._two_output_model(tmp_path)
+        with pytest.raises(ValueError, match=match):
+            import_onnx_policy(path, ports_cfg=ports_cfg)
+
+    def test_the_default_mode_is_the_unchanged_policy_contract(self, tmp_path):
+        """An explicit `mode = "policy"` must be byte-identical to no config."""
+        from onnx import helper
+
+        nodes = [
+            helper.make_node("MatMul", ["state", "w"], ["u"]),
+            helper.make_node("Add", ["u", "b"], ["y"]),
+        ]
+        path = _save(
+            nodes,
+            [_vi("state", [1, 3])],
+            [_vi("y", [1, 3])],
+            [_init("w", np.eye(3)), _init("b", np.zeros(3))],
+            tmp_path,
+        )
+        plain = import_onnx_policy(path, n_x=3)
+        explicit = import_onnx_policy(path, n_x=3, ports_cfg={"mode": "policy"})
+        assert plain.inputs == explicit.inputs == ["state"]
+        assert plain.outputs == explicit.outputs == ["u"]
+        x = np.arange(3.0)
+        np.testing.assert_allclose(
+            interpret(plain.graph, {"state": x})["u"],
+            interpret(explicit.graph, {"state": x})["u"],
+        )
