@@ -473,7 +473,7 @@ class _OnnxImporter:
         self._plan_packed_qkv(nodes, needed)
         self._plan_attn_operand_aliases(nodes, needed)
         if self.graph_mode:
-            return self._build_graph(nodes, real_inputs, graph_outputs, needed)
+            return self._build_graph(graph_proto, nodes, real_inputs, graph_outputs, needed)
         # Only the traversed upstream inputs count as "consumed": a recurrent
         # cell's initial-state slots are intercepted, so the tensors feeding
         # them must not be mistaken for observation inputs, and Y_h/Y_c are only
@@ -579,7 +579,12 @@ class _OnnxImporter:
         return list(outputs)
 
     def _build_graph(
-        self, nodes: list[Any], real_inputs: list[str], outputs: list[str], needed: set[int]
+        self,
+        graph_proto: Any,
+        nodes: list[Any],
+        real_inputs: list[str],
+        outputs: list[str],
+        needed: set[int],
     ) -> ComposedGraph:
         """Import the ONNX graph as the port contract itself.
 
@@ -598,7 +603,16 @@ class _OnnxImporter:
             size = self._port_size(name)
             self.inputs[name] = np.ones(size, dtype=np.float64)
             ports.append(name)
-            self.bind(name, self.emit("input", [], name=name))
+            node_id = self.emit("input", [], name=name)
+            self.bind(name, node_id)
+            # A port is flat, and a flat frame has forgotten which axis is which:
+            # (1, C, 4, 6) and (1, C, 6, 4) are both C*24 values. The declaration
+            # is the only place that still says (C, H, W), and a conv over the
+            # port cannot be emitted without it — so it is recorded here exactly
+            # as the policy path records the observation's extents.
+            _, extents = _declared_obs(next(i for i in graph_proto.input if i.name == name))
+            if extents is not None:
+                self.spatial[node_id] = extents
 
         self._emit_all(nodes, needed)
 
@@ -2922,6 +2936,23 @@ class _OnnxImporter:
             moving = [p for p in perm if declared[p] > 1]
             if moving == sorted(moving):
                 return self._reshape_to(x_id, _collapse_singletons(permuted))
+            if len(moving) == 2 and moving == sorted(moving, reverse=True):
+                # Two data-carrying axes in reverse order is exactly the 2-D
+                # transpose the VM has; every other entry in the perm is a
+                # singleton and moves nothing. This is `flatten(2).transpose(1,2)`
+                # after a patch embedding, and it is real data movement — accepted
+                # only when the bound value really is the declared layout with its
+                # singletons dropped, so a perm over an already-reshaped value
+                # still refuses instead of transposing the wrong thing.
+                real = _collapse_singletons(declared)
+                bound = tuple(int(d) for d in x.shape)
+                # The bound value carries the same flat order either way: a rank-3
+                # target may have been recorded as the matrix itself or as a
+                # 1-channel image (C=1, H*W), and both read H-major.
+                if bound == real:
+                    return self.emit("transpose", [x_id])
+                if bound == (1, int(np.prod(real))):
+                    return self.emit("transpose", [self._reshape_to(x_id, real)])
             raise NotImplementedError(
                 f"ONNX Transpose perm={perm} reorders real axes of {x_name!r} {declared} -> {permuted}: "
                 "the VM has no rank-3 transpose, so a head or batch permutation cannot be expressed as "
