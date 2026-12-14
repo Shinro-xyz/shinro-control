@@ -12,7 +12,7 @@
 //
 // Layout contract, which is why im2col is position-major: gemm's `a` operand is
 // fixed f64 and its `b` operand carries the weight dtype, so the signal matrix has
-// to be `A` (m = spatial_out) and the weight stays in gemm's `TB` slot — that is
+// to be `A` (m = spatial_out) and the weight stays in gemm's codec slot — that is
 // what lets an f32 weight blob skip an f64 copy.
 //
 // Flatness: the lowered VM is a 1-D/2-D machine (lower_zig refuses rank-3+ node
@@ -173,7 +173,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// row-major.
         ///
         /// The output is deliberately **position-major**: that is gemm's `A` operand
-        /// (m = spatial_out), which keeps a possibly-f32 weight in gemm's `TB` slot
+        /// (m = spatial_out), which keeps a possibly-f32 weight in gemm's codec slot
         /// instead of forcing an f64 copy of it.
         ///
         /// The row bounds check is hoisted out of the inner loop: a tap row landing
@@ -225,7 +225,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// row 0.)
         ///
         /// `la.dot` is the same contraction `la.gemm` performs, called with the
-        /// same operands in the same order (the f64 `cols` row first, the `TB`
+        /// same operands in the same order (the f64 `cols` row first, the codec
         /// weight row second), so the arithmetic is unchanged — only where the
         /// result lands. `gemm`'s `alpha`/`beta` were both 1.0 here, and the bias
         /// rode its `c_len == n` per-column case, i.e. one value per output
@@ -235,9 +235,9 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// this group's own. The caller decides, because only the row count says
         /// which convention the weight was baked for.
         pub fn applyInto(
-            comptime TB: type,
+            comptime C: type,
             x: []align(1) const f64,
-            w: []align(1) const TB,
+            w: []align(1) const la.WElem(C),
             b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
@@ -254,7 +254,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                 for (0..spatial_out) |j| {
                     dst[o * spatial_out + j] = la.dot(
                         patch_len,
-                        TB,
+                        C,
                         cols[j * patch_len ..][0..patch_len],
                         wrow,
                     ) + bias;
@@ -265,15 +265,15 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// [`applyInto`]'s block returned by value; see the module doc in
         /// linalg.zig for when to use which convention.
         pub fn apply(
-            comptime TB: type,
+            comptime C: type,
             x: []align(1) const f64,
-            w: []align(1) const TB,
+            w: []align(1) const la.WElem(C),
             b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
         ) [cout_s * spatial_out]f64 {
             var out: [cout_s * spatial_out]f64 = undefined;
-            applyInto(TB, x, w, b, bias_len, cols, &out);
+            applyInto(C, x, w, b, bias_len, cols, &out);
             return out;
         }
 
@@ -289,9 +289,9 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// reserved a `cout_s*spatial_out` stack array per group and then copied it
         /// into `out[si*cout_s*spatial_out..]`.
         pub fn forwardInto(
-            comptime TB: type,
+            comptime C: type,
             x: []align(1) const f64,
-            w: []align(1) const TB,
+            w: []align(1) const la.WElem(C),
             b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
@@ -307,12 +307,12 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                 // Shared: the same rows for every group. Grouped: this group's own
                 // block, so the blob is (channel_out, patch_len) and grows with the
                 // group count the way torch's weight does.
-                const ws: []align(1) const TB = if (shared)
+                const ws: []align(1) const la.WElem(C) = if (shared)
                     w[0 .. cout_s * patch_len]
                 else
                     w[si * cout_s * patch_len ..][0 .. cout_s * patch_len];
                 applyInto(
-                    TB,
+                    C,
                     xs,
                     ws,
                     bs,
@@ -327,15 +327,15 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// linalg.zig for when to use which convention. The VM's `.conv` arm uses
         /// `forwardInto`, because a layer's output is activation-sized.
         pub fn forward(
-            comptime TB: type,
+            comptime C: type,
             x: []align(1) const f64,
-            w: []align(1) const TB,
+            w: []align(1) const la.WElem(C),
             b: []align(1) const f64,
             comptime bias_len: usize,
             cols: *[cols_len]f64,
         ) [channel_out * spatial_out]f64 {
             var out: [channel_out * spatial_out]f64 = undefined;
-            forwardInto(TB, x, w, b, bias_len, cols, &out);
+            forwardInto(C, x, w, b, bias_len, cols, &out);
             return out;
         }
     };

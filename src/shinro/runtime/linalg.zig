@@ -66,6 +66,223 @@ const SIMD_VL = std.simd.suggestVectorLength(f64) orelse 1;
 /// path.
 const SIMD_MIN_K = @max(2 * SIMD_VL, 8);
 
+// ─── weight storage encodings (quantization) ─────────────────────────────
+//
+// How a *weight* operand's bytes are encoded is a build-time decision, so it is
+// carried in the **type**, not in a runtime tag: `Quant(spec)` returns a type
+// whose `W` (storage element), `A` (accumulator), `decode` and `finish` the
+// kernels read at comptime. Each encoding present in a graph therefore costs
+// exactly one kernel instantiation and the rest is dead-code-eliminated.
+//
+// This absorbs the older `comptime TB: type` seam (f64 vs f32 weights) rather
+// than adding a second mechanism beside it: passing a bare float type is still
+// accepted and normalises to the matching codec ([`codecOf`]), so every
+// historical call site keeps working unchanged.
+
+/// Storage element of a weight operand.
+pub const Elem = enum { f64, f32, f16, bf16, i8, u8 };
+
+/// Accumulator (compute) type. Pinned to f64 at the kernel boundary for now —
+/// see [`assertF64Boundary`].
+pub const AccT = enum { f64, f32 };
+
+/// One weight encoding. Every field is comptime; the *scale rides in the type*
+/// so no kernel signature needs an extra scale argument. A distinct scale value
+/// therefore instantiates a distinct kernel: correct, and cheap here because a
+/// graph's weights are few and its shapes already differ. The per-channel rung
+/// moves the scale to a runtime slice and removes that duplication.
+pub const QSpec = struct {
+    elem: Elem = .f64,
+    acc: AccT = .f64,
+    /// `true` when the encoding needs `dequant = q * scale` (int8 always).
+    scaled: bool = false,
+    /// The per-tensor scale, applied once to each contraction result.
+    scale: f64 = 1.0,
+    /// Block length along the contraction axis. `0` = the whole contraction.
+    /// Reserved for the block rung; block decoding is not implemented yet.
+    blk: usize = 0,
+    /// Affine (asymmetric) encoding: `w = scale * (q - zero)` instead of
+    /// `scale * q`. Applies to integer storage only. Costs one activation sum
+    /// per contraction — see [`Quant.finish`].
+    affine: bool = false,
+    /// The zero point, in *quantized* units: the `q` that represents 0.0.
+    /// Must be integral and in the element's range. Ignored unless `affine`.
+    zero: f64 = 0.0,
+};
+
+/// `Quant(spec)` — the weight-encoding type the kernels are generic over.
+///
+/// Declines impossible combinations at comptime instead of approximating them:
+/// a scale that would be silently ignored, an unscaled integer weight, a
+/// non-integral or out-of-range zero point, a block length that is not a power
+/// of two, or an accumulator narrower than the storage it decodes.
+pub fn Quant(comptime q: QSpec) type {
+    comptime {
+        if (q.blk != 0)
+            @compileError("quant: block encodings are not implemented — leave .blk = 0");
+        if (q.scaled and q.scale == 0.0)
+            @compileError("quant: a scaled codec needs a non-zero scale");
+        if (!q.scaled and q.scale != 1.0)
+            @compileError("quant: .scale is ignored unless .scaled = true");
+        if (q.elem == .f64 and q.scaled)
+            @compileError("quant: f64 storage needs no scale");
+        if (q.elem == .f64 and q.acc == .f32)
+            @compileError("quant: f64 storage with f32 compute narrows for no bytes — store f32");
+        if (isInt(q.elem) and !q.scaled)
+            @compileError("quant: an integer weight needs a scale (.scaled = true)");
+        if (q.affine and !isInt(q.elem))
+            @compileError("quant: affine (zero-point) applies to integer storage only — " ++
+                "a float encoding has no zero point");
+        if (!q.affine and q.zero != 0.0)
+            @compileError("quant: .zero is ignored unless .affine = true");
+        if (q.affine) {
+            if (@floor(q.zero) != q.zero)
+                @compileError("quant: .zero must be integral — it is the quantized code for 0.0");
+            const lo: f64 = if (q.elem == .u8) 0.0 else -128.0;
+            const hi: f64 = if (q.elem == .u8) 255.0 else 127.0;
+            if (q.zero < lo or q.zero > hi)
+                @compileError("quant: .zero is outside the storage element's range");
+        }
+    }
+    return struct {
+        /// Storage element — what the blob is typed as.
+        pub const W = elemType(q.elem);
+        /// Accumulator — every element widens into this before it is summed.
+        pub const A = accType(q.acc);
+        pub const scaled = q.scaled;
+        pub const scale = q.scale;
+        pub const affine = q.affine;
+        pub const zero = q.zero;
+
+        /// Element → accumulator. Exact for every encoding this file supports:
+        /// f16 and bf16 widen losslessly and the integer codes are exact well
+        /// past any real contraction length, so a node's only error is its own
+        /// quantization.
+        pub inline fn decode(b: W) A {
+            return switch (q.elem) {
+                .f64 => b,
+                .f32, .f16 => @floatCast(b),
+                // Zig has no bf16: the top 16 bits of an f32, so the decode is a
+                // shift (round-to-nearest-even happened at encode time) and the
+                // widen to f64 is exact.
+                .bf16 => @floatCast(@as(f32, @bitCast(@as(u32, b) << 16))),
+                .i8, .u8 => @floatFromInt(b),
+            };
+        }
+
+        /// [`decode`] over one SIMD lane group. Same arithmetic per lane, so the
+        /// vector and scalar paths agree bit for bit.
+        pub inline fn decodeVec(v: @Vector(SIMD_VL, W)) @Vector(SIMD_VL, A) {
+            return switch (q.elem) {
+                .f64 => v,
+                .f32, .f16 => @floatCast(v),
+                // The shift needs a wider lane: u16 cannot be shifted by 16, so
+                // widen to u32, shift into the f32 exponent position, bitcast.
+                .bf16 => @floatCast(@as(@Vector(SIMD_VL, f32),
+                    @bitCast(@as(@Vector(SIMD_VL, u32), @intCast(v)) << @splat(16)))),
+                .i8, .u8 => @floatFromInt(v),
+            };
+        }
+
+        /// Dequantize one *contraction result* `sum(a·q)` into the real-valued
+        /// result, given that contraction's activation sum `a_sum = sum(a)`.
+        ///
+        /// Symmetric: `scale * sum(a·q)`.
+        /// Affine:     `scale * (sum(a·q) - zero * sum(a))`, because
+        ///             `sum a·(q - z) = sum(a·q) - z·sum(a)`.
+        ///
+        /// Applying the scale once per contraction rather than once per element
+        /// is the whole point of the layout; `a_sum` is read only on the affine
+        /// path, so a symmetric codec pays nothing for it.
+        pub inline fn finish(s: A, a_sum: A) A {
+            if (!q.scaled) return s;
+            if (q.affine) return q.scale * (s - q.zero * a_sum);
+            return s * q.scale;
+        }
+    };
+}
+
+fn elemType(comptime e: Elem) type {
+    return switch (e) {
+        .f64 => f64,
+        .f32 => f32,
+        .f16 => f16,
+        .bf16 => u16,
+        .i8 => i8,
+        .u8 => u8,
+    };
+}
+
+fn isInt(comptime e: Elem) bool {
+    return e == .i8 or e == .u8;
+}
+
+fn accType(comptime a: AccT) type {
+    return switch (a) {
+        .f64 => f64,
+        .f32 => f32,
+    };
+}
+
+/// The shipped weight encodings.
+pub const F64 = Quant(.{});
+pub const F32 = Quant(.{ .elem = .f32 });
+pub const F16 = Quant(.{ .elem = .f16 });
+pub const BF16 = Quant(.{ .elem = .bf16 });
+
+/// Symmetric int8: `w = scale * q`, `q ∈ [-127, 127]`, `scale = max|W|/127`.
+/// The weight encoding — near-zero-mean tensors lose nothing to a zero point.
+pub fn Q8(comptime scale: f64) type {
+    return Quant(.{ .elem = .i8, .scaled = true, .scale = scale });
+}
+
+/// Affine (asymmetric) int8: `w = scale * (q - zero)`, `q ∈ [-128, 127]`.
+/// `zero` is the code for 0.0; the contraction subtracts `zero * sum(a)`.
+pub fn Q8A(comptime scale: f64, comptime zero: f64) type {
+    return Quant(.{ .elem = .i8, .scaled = true, .affine = true, .scale = scale, .zero = zero });
+}
+
+/// Affine uint8: `w = scale * (q - zero)`, `q ∈ [0, 255]`. The asymmetric form
+/// activations use (`scale = (max-min)/255`, `zero = round(-min/scale)`); a
+/// weight row with a large positive offset can prefer it too.
+pub fn U8A(comptime scale: f64, comptime zero: f64) type {
+    return Quant(.{ .elem = .u8, .scaled = true, .affine = true, .scale = scale, .zero = zero });
+}
+
+/// Normalise a kernel's comptime weight-type argument: either a codec type
+/// ([`Quant`]) or a bare float element type, which is the historical
+/// `comptime TB: type` spelling. Anything else is a compile error rather than a
+/// silent fallback.
+pub fn codecOf(comptime C: type) type {
+    return switch (@typeInfo(C)) {
+        .@"struct" => C,
+        else => switch (C) {
+            f64 => F64,
+            f32 => F32,
+            f16 => F16,
+            else => @compileError(
+                "linalg: expected a weight codec (Quant(..)) or a float weight type, found " ++ @typeName(C),
+            ),
+        },
+    };
+}
+
+/// The storage element of a kernel's weight-type argument.
+pub fn WElem(comptime C: type) type {
+    return codecOf(C).W;
+}
+
+/// The kernels write f64 outputs and read f64 activations, so the accumulator
+/// must stay f64 until that boundary is widened too. Flipping `acc` to `f32`
+/// without touching the boundary would silently halve the compute precision of
+/// a graph whose ports are still f64 — refuse instead.
+fn assertF64Boundary(comptime K: type) void {
+    if (K.A != f64)
+        @compileError("linalg: the kernel boundary is f64 (host ports are double) — " ++
+            "storage may be quantized, compute may not, yet (accumulator is " ++
+            @typeName(K.A) ++ ")");
+}
+
 /// One output row of a row-major product: `out[0..n] = a_row (k,) @ b (k,n)`.
 ///
 /// Shared by `matmul` (once per output row) and `vecmat` (its single row).
@@ -161,15 +378,15 @@ pub fn matmulInto(dst: []f64, comptime m: usize, comptime k: usize, comptime n: 
 /// output element is a vector `dot`. This is the recurrent cells' hot path
 /// (`x·Wᵀ` and `h·Rᵀ`), where `k` is the input/hidden width — far above
 /// `SIMD_MIN_K`.
-pub fn matvec(comptime m: usize, comptime k: usize, comptime TB: type, a: []align(1) const TB, v: []align(1) const f64) [m]f64 {
+pub fn matvec(comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const f64) [m]f64 {
     var out: [m]f64 = undefined;
-    matvecInto(&out, m, k, TB, a, v);
+    matvecInto(&out, m, k, C, a, v);
     return out;
 }
 
 /// [`matvec`] writing into caller-owned `dst`; see [`matmulInto`] for why.
-pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime TB: type, a: []align(1) const TB, v: []align(1) const f64) void {
-    for (0..m) |i| dst[i] = dot(k, TB, v, a[i * k ..][0..k]);
+pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const f64) void {
+    for (0..m) |i| dst[i] = dot(k, C, v, a[i * k ..][0..k]);
 }
 
 /// Vector-matrix multiply: (k,) @ (k, n) -> (n,), flat output.
@@ -438,32 +655,67 @@ pub fn onehotInto (dst: []f64, comptime depth: usize, idx:usize) void{
 /// An f32 weight is widened to f64 **per vector lane** (one `@floatCast` per
 /// `SIMD_VL` elements, not per element), so the accumulation stays f64 and the
 /// result is identical to the f64 path while the weight bytes are halved.
-/// Vector dot product of `a` (always f64) with `b`, whose element type is the
-/// explicit comptime `TB` — `f64` normally, `f32` when the source node is a
-/// constant that was baked into the f32 weight blob. The VM picks `TB` from the
-/// node's op at comptime, so there is exactly one kernel and no inferred
-/// argument type: passing a `[]const f32` where `TB = f64` is a compile error.
+/// Sum a contiguous f64 vector. Only the affine codec needs it — the
+/// zero-point correction is `zero * sum(a)` — and it is comptime-eliminated for
+/// every other encoding, so a symmetric or plain-float graph never calls it.
 ///
-/// An f32 weight is widened to f64 **per vector lane** (one `@floatCast` per
-/// `SIMD_VL` elements, not per element), so the accumulation stays f64 and the
-/// result is identical to the f64 path while the weight bytes are halved.
-pub fn dot(comptime len: usize, comptime TB: type, a: []align(1) const f64, b: []align(1) const TB) f64 {
+/// Same lane splitting and tail as [`dot`], so `sum(a)` and `Σ a·q` reduce in a
+/// consistent order and the correction does not inherit a second, different
+/// associativity than the product it corrects.
+fn sumVec(comptime len: usize, a: []align(1) const f64) f64 {
     if (len < SIMD_MIN_K or SIMD_VL <= 1) {
         var s: f64 = 0.0;
-        for (0..len) |p| s += a[p] * @as(f64, @floatCast(b[p]));
+        for (0..len) |p| s += a[p];
+        return s;
+    }
+    var acc: @Vector(SIMD_VL, f64) = @splat(0.0);
+    var p: usize = 0;
+    while (p + SIMD_VL <= len) : (p += SIMD_VL) {
+        acc += @as(@Vector(SIMD_VL, f64), a[p..][0..SIMD_VL].*);
+    }
+    var s: f64 = @reduce(.Add, acc);
+    while (p < len) : (p += 1) s += a[p];
+    return s;
+}
+
+/// The contraction itself: `Σ a·q`, undequantized. [`dot`] is the
+/// self-contained form; `gemmInto` calls this directly so it can hoist one
+/// activation sum across all `n` output columns of a row.
+fn dotCore(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
+    const K = codecOf(C);
+    comptime assertF64Boundary(K);
+    if (len < SIMD_MIN_K or SIMD_VL <= 1) {
+        var s: f64 = 0.0;
+        for (0..len) |p| s += a[p] * K.decode(b[p]);
         return s;
     }
     var acc: @Vector(SIMD_VL, f64) = @splat(0.0);
     var p: usize = 0;
     while (p + SIMD_VL <= len) : (p += SIMD_VL) {
         const av: @Vector(SIMD_VL, f64) = a[p..][0..SIMD_VL].*;
-        const bw: @Vector(SIMD_VL, TB) = b[p..][0..SIMD_VL].*;
-        const bv: @Vector(SIMD_VL, f64) = @floatCast(bw);
+        const bv: @Vector(SIMD_VL, f64) = K.decodeVec(b[p..][0..SIMD_VL].*);
         acc = @mulAdd(@Vector(SIMD_VL, f64), av, bv, acc);
     }
     var s: f64 = @reduce(.Add, acc);
-    while (p < len) : (p += 1) s += a[p] * @as(f64, @floatCast(b[p]));
+    while (p < len) : (p += 1) s += a[p] * K.decode(b[p]);
     return s;
+}
+
+/// Vector dot product of `a` (always f64) with `b`, whose **encoding** is the
+/// comptime `C` — a bare float type (`f64` normally, `f32` for the f32 weight
+/// blob) or a full [`Quant`] codec, normalised by [`codecOf`]. The VM picks `C`
+/// from the weight's source node at comptime, so there is exactly one kernel per
+/// encoding and passing a blob of the wrong element type is a compile error.
+///
+/// A narrow weight is widened to f64 **per vector lane** (one decode per
+/// `SIMD_VL` elements, not per element), so the accumulation stays f64 and the
+/// dequantization is applied once to the contraction result rather than to every
+/// element — the same `scale * Σ a·q` the reference computes. An affine codec
+/// additionally subtracts `zero * Σ a`, which is why this form also sums `a`.
+pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
+    const K = codecOf(C);
+    const a_sum: f64 = if (K.affine) sumVec(len, a) else 0.0;
+    return K.finish(dotCore(len, C, a, b), a_sum);
 }
 
 /// Fused dense layer: `out = alpha * (A @ B') + beta * C`, flat row-major.
@@ -480,14 +732,14 @@ pub fn dot(comptime len: usize, comptime TB: type, a: []align(1) const f64, b: [
 /// runs at m = 1.
 pub fn gemm (
      comptime m: usize,comptime k: usize,comptime n: usize,comptime alpha:f64,comptime beta:f64,comptime transB: bool,
-     comptime TB: type,
+     comptime C: type,
      a:[]align(1) const f64,
-     b:[]align(1) const TB,
+     b:[]align(1) const WElem(C),
      c:[]align(1) const f64,
      comptime c_len:usize
  ) [m*n]f64 {
      var out: [m*n]f64 = undefined;
-     gemmInto(&out, m, k, n, alpha, beta, transB, TB, a, b, c, c_len);
+     gemmInto(&out, m, k, n, alpha, beta, transB, C, a, b, c, c_len);
      return out;
  }
 
@@ -502,23 +754,32 @@ pub fn gemm (
 pub fn gemmInto (
      dst: []f64,
      comptime m: usize,comptime k: usize,comptime n: usize,comptime alpha:f64,comptime beta:f64,comptime transB: bool,
-     comptime TB: type,
+     comptime C: type,
      a:[]align(1) const f64,
-     b:[]align(1) const TB,
+     b:[]align(1) const WElem(C),
      c:[]align(1) const f64,
      comptime c_len:usize
  ) void {
+     const K = codecOf(C);
+     comptime assertF64Boundary(K);
      for (0..m) |i| {
+         const a_row = a[i * k ..][0..k];
+         // The affine correction is `zero * Σa` and `Σa` does not depend on the
+         // output column, so it is computed once per row instead of once per
+         // (row, column) — the affine codec would otherwise double the flops of
+         // an m=1 policy matmul.
+         const a_sum: f64 = if (K.affine) sumVec(k, a_row) else 0.0;
          for (0..n) |j| {
              const s: f64 = if (transB)
-                 dot(k, TB, a[i * k ..][0..k], b[j * k ..][0..k])
+                 K.finish(dotCore(k, C, a_row, b[j * k ..][0..k]), a_sum)
              else blk: {
                  // transB=false walks B with stride n (column-major over a
                  // row-major weight), so the contraction is not contiguous and
-                 // stays scalar.
+                 // stays scalar. The dequantization still applies once, to the
+                 // contraction result.
                  var t: f64 = 0.0;
-                 for (0..k) |p| t += a[i * k + p] * @as(f64, @floatCast(b[p * n + j]));
-                 break :blk t;
+                 for (0..k) |p| t += a_row[p] * K.decode(b[p * n + j]);
+                 break :blk K.finish(t, a_sum);
              };
              const cj= if (c_len==1) c[0] else if (c_len==n) c[j] else c[i*n+j];
              dst[i*n+j]= alpha*s+beta*cj;
@@ -654,16 +915,16 @@ pub fn eluInto(dst: []f64, comptime m: usize, comptime alpha: f64, a: []align(1)
 pub fn lstm_cell(
     comptime H: usize,
     comptime I: usize,
-    comptime TB: type,
+    comptime C: type,
     x: []align(1) const f64,
-    w: []align(1) const TB,
-    r: []align(1) const TB,
+    w: []align(1) const WElem(C),
+    r: []align(1) const WElem(C),
     b: []align(1) const f64,
     h_prev: []align(1) const f64,
     c_prev: []align(1) const f64,
 ) [2 * H]f64 {
-    const gx = matvec(4 * H, I, TB, w, x); // x·Wᵀ
-    const gh = matvec(4 * H, H, TB, r, h_prev); // h·Rᵀ
+    const gx = matvec(4 * H, I, C, w, x); // x·Wᵀ
+    const gh = matvec(4 * H, H, C, r, h_prev); // h·Rᵀ
 
     var out: [2 * H]f64 = undefined;
     for (0..H) |j| {
@@ -701,15 +962,16 @@ pub fn gru_cell(
     comptime H: usize,
     comptime I: usize,
     comptime lbr: bool,
-    comptime TB: type,
+    comptime C: type,
     x: []align(1) const f64,
-    w: []align(1) const TB,
-    r: []align(1) const TB,
+    w: []align(1) const WElem(C),
+    r: []align(1) const WElem(C),
     b: []align(1) const f64,
     h_prev: []align(1) const f64,
 ) [H]f64 {
-    const gx = matvec(3 * H, I, TB, w, x); // x·Wᵀ
-    const gh = matvec(3 * H, H, TB, r, h_prev); // h·Rᵀ
+    const K = codecOf(C);
+    const gx = matvec(3 * H, I, C, w, x); // x·Wᵀ
+    const gh = matvec(3 * H, H, C, r, h_prev); // h·Rᵀ
 
     var z: [H]f64 = undefined;
     var r_g: [H]f64 = undefined;
@@ -733,7 +995,7 @@ pub fn gru_cell(
         var ghr: [H]f64 = undefined;
         for (0..H) |j| {
             var s: f64 = 0.0;
-            for (0..H) |p| s += @as(f64, @floatCast(r[(2 * H + j) * H + p])) * rh[p];
+            for (0..H) |p| s += K.decode(r[(2 * H + j) * H + p]) * rh[p];
             ghr[j] = s;
         }
         for (0..H) |j| {
@@ -758,15 +1020,15 @@ pub fn gru_cell(
 pub fn rnn_cell(
     comptime H: usize,
     comptime I: usize,
-    comptime TB: type,
+    comptime C: type,
     x: []align(1) const f64,
-    w: []align(1) const TB,
-    r: []align(1) const TB,
+    w: []align(1) const WElem(C),
+    r: []align(1) const WElem(C),
     b: []align(1) const f64,
     h_prev: []align(1) const f64,
 ) [H]f64 {
-    const gx = matvec(H, I, TB, w, x); // x·Wᵀ
-    const gh = matvec(H, H, TB, r, h_prev); // h·Rᵀ
+    const gx = matvec(H, I, C, w, x); // x·Wᵀ
+    const gh = matvec(H, H, C, r, h_prev); // h·Rᵀ
     var out: [H]f64 = undefined;
     for (0..H) |j| out[j] = std.math.tanh(gx[j] + gh[j] + b[j] + b[H + j]);
     return out;
@@ -993,7 +1255,7 @@ pub fn attention(
             // runs over contiguous head_dim floats, so it routes through the
             // SIMD `dot` for a policy-sized head width (>= SIMD_MIN_K).
             for (0..seq_len) |j| {
-                p[j] = scale * dot(head_dim, f64, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]);
+                p[j] = scale * dot(head_dim, F64, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]);
             }
             // The existing softmax kernel, one row — no second implementation to
             // keep in step. The call's result location is `pr`, so the returned
