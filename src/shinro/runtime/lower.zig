@@ -850,16 +850,15 @@ pub fn Vm(comptime Ctx: type) type {
                         if (w_n.cols != I) @compileError("lstm: W (4H, I) input width must match the activation width");
                         if (node.rows * node.cols != 2 * H) @compileError("lstm: output slot must be 2*H ([h_next ‖ c_next])");
                     }
-                    // W and R carry the same encoding (the lowerer keeps them
-                    // coherent) and a codec carries one scale, so one comptime choice
-                    // serves both — if they ever disagreed, this would be a type error
-                    // rather than a read from the wrong blob.
+                    // W and R are two different matrices with two different ranges,
+                    // so each side carries its own codec: `la.Cells` splits them and
+                    // each side's kernel type follows its own blob's tag.
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.lstm_cell(
                         H,
                         I,
-                        codecAt(wi),
+                        la.Cells(codecAt(wi), codecAt(ri)),
                         x,
                         weightsAt(wi, &workspace),
                         weightsAt(ri, &workspace),
@@ -889,7 +888,7 @@ pub fn Vm(comptime Ctx: type) type {
                         H,
                         I,
                         lbr,
-                        codecAt(wi),
+                        la.Cells(codecAt(wi), codecAt(ri)),
                         x,
                         weightsAt(wi, &workspace),
                         weightsAt(ri, &workspace),
@@ -915,7 +914,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const res = la.rnn_cell(
                         H,
                         I,
-                        codecAt(wi),
+                        la.Cells(codecAt(wi), codecAt(ri)),
                         x,
                         weightsAt(wi, &workspace),
                         weightsAt(ri, &workspace),

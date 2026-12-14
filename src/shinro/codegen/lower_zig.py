@@ -809,8 +809,6 @@ def _is_contraction_weight(
     node: Node,
     consumers: dict[int, list[tuple[int, int]]],
     g: Graph,
-    *,
-    allow_cells: bool = True,
 ) -> bool:
     """Whether a constant is only ever read as a contraction's weight operand.
 
@@ -820,9 +818,9 @@ def _is_contraction_weight(
     non-f64 constant. A cell's bias B (position 3) deliberately stays on the f64
     blob: it is tiny.
 
-    ``allow_cells=False`` excludes the recurrent cells, which is what the int8
-    path needs: a cell reads W and R through *one* codec, and one codec carries one
-    scale, so a per-tensor scale cannot serve two different matrices.
+    A cell's W and R are two separate constants, so each carries its own codec
+    (``la.Cells(CW, CR)``) and its own scale — that is what lets a cell quantize its
+    two matrices independently, with different ranges.
     """
     uses = consumers.get(node_index)
     if not uses:
@@ -835,7 +833,7 @@ def _is_contraction_weight(
         # the weight-halving the seam exists for never happened.
         if cop in ("gemm", "conv") and pos == 1:
             continue
-        if allow_cells and cop in ("lstm", "gru", "rnn") and pos in (1, 2):
+        if cop in ("lstm", "gru", "rnn") and pos in (1, 2):
             continue
         return False
     return True
@@ -917,14 +915,12 @@ def _weight_tags(
     a const node that gets a narrower blob (absent ⇒ f64), and ``scales[i]`` is the
     per-tensor dequantization scale (only int8 uses one).
 
-    Two rules keep ``lower.zig`` sound:
+    One rule keeps ``lower.zig`` sound: **eligibility** — only the consumer positions
+    the five narrow-weight arms read, so no other arm can meet a non-f64 const.
 
-    - **Eligibility.** Only the consumer positions the five narrow-weight arms read,
-      so no other arm can meet a non-f64 const.
-    - **Coherence.** A recurrent cell reads W and R through *one* codec, so both
-      must carry the same encoding; if only one is eligible, both stay f64. Without
-      this, one side would be read out of the wrong blob and the result would be
-      plausible garbage rather than an error.
+    A cell's W and R used to share one codec, which forced a coherence rule keeping
+    them on the same encoding. ``la.Cells(CW, CR)`` gives each side its own, so they
+    may now differ and each side's kernel type follows its own blob's tag.
     """
     if encoding not in _WEIGHT_ENCODINGS:
         raise ValueError(
@@ -938,22 +934,13 @@ def _weight_tags(
     for i, n in enumerate(g.nodes):
         if n.op != "const":
             continue
-        allow_cells = encoding not in ("q8", "q8x8")
         if encoding == "f32":
             eligible = _is_f32_weight(i, n, consumers, g)
         else:
-            eligible = _is_contraction_weight(i, n, consumers, g, allow_cells=allow_cells)
+            eligible = _is_contraction_weight(i, n, consumers, g)
         if not eligible:
             continue
         tags[i] = encoding
         if encoding in ("q8", "q8x8"):
             scales[i] = _int8_scale(np.asarray(n.attrs["value"], dtype=np.float64).ravel())
-
-    for n in g.nodes:
-        if n.op in ("lstm", "gru", "rnn"):
-            w_i, r_i = int(n.inputs[1]), int(n.inputs[2])
-            if (w_i in tags) != (r_i in tags) or tags.get(w_i) != tags.get(r_i):
-                for k in (w_i, r_i):
-                    tags.pop(k, None)
-                    scales.pop(k, None)
     return tags, scales
