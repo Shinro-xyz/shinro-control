@@ -100,9 +100,10 @@ pub const nodes = [_]Node{
     .{ .op = .mul, .inputs = &.{ 17, 18 }, .rows = 4, .cols = 1, .aux = 0, .vec = true },
     .{ .op = .out, .inputs = &.{19}, .rows = 4, .cols = 1, .aux = 0, .vec = true },
 };
-pub const QTag = enum { f64, f32, f16, bf16, q8, q8x8 };
+pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };
 pub const qtag = [_]QTag{.f64, .f64, .f64, .f64, .f64, .f64, .f32, .f32, .f64, .f64, .f64, .f32, .f64, .f64, .f64, .f32, .f64, .f64, .f64, .f64, .f64,};
 pub const scale_of = [_]f64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,};
+pub const zero_of = [_]f64{0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,};
 
 const _consts: [8104]u8 align(@alignOf(f64)) = @embedFile("drone_gru_consts.bin").*;
 pub const const_blob: []const f64 = std.mem.bytesAsSlice(f64, &_consts);
