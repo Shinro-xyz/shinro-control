@@ -31,14 +31,19 @@ test "VM: input packing, const matmul, add, clip, named + state outputs" {
     // fixture's two input ports live at aux offsets 0 (x) and 2 (r), so the
     // packed buffer is [x0, x1, r0, r1].
     var inputs = [_]f64{ 1, 2, 0.5, -0.5 };
-    var outputs = [_]f64{ 0, 0 };
+    var outputs = [_]f64{ 0, 0, 0 };
     var state = [_]f64{ 0, 0 };
 
     lower.Vm(Ctx).step(&inputs, &outputs, &state);
 
     // y = A@x = [2, 6]; z = y + b = [3, 8]; clip into [-10, 5] -> [3, 5].
-    try std.testing.expectEqualSlices(f64, &[_]f64{ 3, 5 }, &outputs);
-    // The second `out` node (aux >= n_outputs) routes to state_out as tanh(r).
+    try std.testing.expectEqualSlices(f64, &[_]f64{ 3, 5 }, outputs[0..2]);
+    // The quantized weight: q = [64, -127] with scale 0.5 decodes to
+    // w = [32, -63.5], so x @ w = 1*32 + 2*(-63.5) = -95. Exact in f64: the scale
+    // is a power of two, so widening q and multiplying reproduces the value the
+    // dequantized weight would have had bit for bit.
+    try std.testing.expectEqual(@as(f64, -95.0), outputs[2]);
+    // The last `out` node (aux >= n_outputs) routes to state_out as tanh(r).
     // Both sides call std.math.tanh on the same input, so this is exact.
     try std.testing.expectEqual(std.math.tanh(@as(f64, 0.5)), state[0]);
     try std.testing.expectEqual(std.math.tanh(@as(f64, -0.5)), state[1]);
@@ -46,7 +51,7 @@ test "VM: input packing, const matmul, add, clip, named + state outputs" {
 
 test "VM: recurrent state output feeds back as the next tick's input" {
     var inputs = [_]f64{ 1, 2, 0.5, -0.5 };
-    var outputs = [_]f64{ 0, 0 };
+    var outputs = [_]f64{ 0, 0, 0 };
     var state = [_]f64{ 0, 0 };
 
     lower.Vm(Ctx).step(&inputs, &outputs, &state);
@@ -56,11 +61,12 @@ test "VM: recurrent state output feeds back as the next tick's input" {
     // is independent of r, so it must be unchanged.
     inputs[2] = state[0];
     inputs[3] = state[1];
-    var outputs2 = [_]f64{ 0, 0 };
+    var outputs2 = [_]f64{ 0, 0, 0 };
     var state2 = [_]f64{ 0, 0 };
     lower.Vm(Ctx).step(&inputs, &outputs2, &state2);
 
-    try std.testing.expectEqualSlices(f64, &[_]f64{ 3, 5 }, &outputs2);
+    try std.testing.expectEqualSlices(f64, &[_]f64{ 3, 5 }, outputs2[0..2]);
+    try std.testing.expectEqual(@as(f64, -95.0), outputs2[2]);
     try std.testing.expectEqual(std.math.tanh(std.math.tanh(@as(f64, 0.5))), state2[0]);
     try std.testing.expectEqual(std.math.tanh(std.math.tanh(@as(f64, -0.5))), state2[1]);
 }

@@ -89,6 +89,40 @@ row** rather than once per `(row, column)` — it does not depend on the output
 column, and without the hoist an `m = 1` policy matmul would double its flops.
 `conv` and the cells go through `dot`, which sums its own activation.
 
+### The capability surface
+
+What the runtime can be *asked for* is a separate question from what a given policy
+should use, and the two got confused while this was built: an encoding the emitter
+cannot emit is not a capability, it is an unreachable branch. So every codec below is
+selectable end to end through `lower_zig(..., weight_encoding=...)`, and each has been
+built and scored against a real policy:
+
+| encoding | stored as | scale | zero | reaches |
+| --- | --- | --- | --- | --- |
+| `f64` | f64 | - | - | everything (default, unchanged) |
+| `f32` | f32 | - | - | gemm/conv/cells, lossless |
+| `f16` | f16 | - | - | gemm/conv/cells |
+| `bf16` | u16 | - | - | gemm/conv/cells |
+| `q8` | i8 | per-tensor, comptime | - | gemm/conv/cells (weights only) |
+| `q8a` | i8 | per-tensor, comptime | **yes** | gemm/conv/cells (weights only) |
+| `q8x8` | i8 | per-tensor, comptime | - | gemm/conv/cells (int8 activations, `i32` interior) |
+
+`q8a` is the affine weight form: the range is widened to contain zero, the offset is
+computed in unsigned code space and stored shifted by -128, so `w = scale·(q−zero)`
+still holds and `zero` stays inside `i8` for every tensor (`Quant` checks that at
+comptime, and it is the check that caught the first, wrong version of the emitter).
+Measured on go2, same f64 baseline: `q8` **1.91e-2**, `q8a` **1.72e-2** — affine is
+worth about a tenth of the error on tensors that are not centred on zero.
+
+`U8A` is the one kernel codec the emitter does not emit, and it is not a gap: storing
+unsigned codes and storing signed codes differ by a constant 128 that the zero point
+absorbs exactly (`q_u8 − zero_u8 = q_i8 − zero_i8`), so `q8a` covers every case `U8A`
+would, with one blob type instead of two.
+
+The accuracy and tick tables further down are **guidance for choosing**, not gates on
+what exists: they say which encoding suits which policy, not which ones the runtime
+offers.
+
 ### Decode table
 
 | elem | `W` | decode | error vs f64 |
@@ -149,36 +183,291 @@ biases, recurrent states and destinations stay `f64`, which is invariant 2 made
 visible in the signature. `assertF64Boundary` turns an `acc = .f32` codec into a
 compile error rather than a silent precision drop.
 
-## Comptime binding in `lower.zig` (planned, blocked)
+## Comptime binding in `lower.zig` (implemented)
 
-This is the step-4 design, not implemented yet — see [Blocked](#blocked-what-steps-4-7-need).
-Today the five arms select `la.F32` / `la.F64` from the existing `.cst_f32` /
-`.cst` op, which is the same mechanism with only two encodings available.
-
-`graph_data.zig` would emit a dense `QTag` per node plus `scale_of`; `lower.zig`
-maps the tag to a `QSpec` and instantiates once:
+`lower_zig()` emits the encoding choice as **data**, and the VM turns that data
+back into a **type** at comptime. Three pieces, all generated:
 
 ```zig
-const wi  = comptime node.inputs[1];
-const tag = comptime g.q[wi];
-switch (tag) {
-    inline .f16  => gemmArm(linalg.F16,  comptime g.scale_of[wi], ...),
-    inline .bf16 => gemmArm(linalg.BF16, comptime g.scale_of[wi], ...),
-    inline .i8   => gemmArm(linalg.Q8,   comptime g.scale_of[wi], ...),
-    ...
+pub const QTag = enum { f64, f32, f16, bf16, q8 };
+pub const qtag     = [_]QTag{ .f64, .f32, ... };   // dense: one entry per node
+pub const scale_of = [_]f64{ 1.0, 0.25, ... };     // read only for a .q8 tag
+```
+
+`lower.zig` maps a weight node to its codec and its blob in two helpers, so each
+of the five arms collapsed to two or three lines:
+
+```zig
+fn codecAt(comptime wi: usize) type {
+    return switch (comptime g.qtag[wi]) {
+        .f64 => la.F64, .f32 => la.F32, .f16 => la.F16, .bf16 => la.BF16,
+        .q8  => la.Q8(comptime g.scale_of[wi]),   // the scale rides in the type
+    };
+}
+
+fn weightsAt(comptime wi: usize, buf: *[g.buf_len]f64) []align(1) const la.WElem(codecAt(wi))
+```
+
+The `f64` prong of `weightsAt` calls `node_input_at` rather than reading
+`const_blob` directly, so a **runtime** weight (any node the lowering could not
+bake) keeps working exactly as before. `node_input_at` now refuses the four
+narrow const ops with `unreachable`: a narrow weight has no honest f64 result, and
+falling through would return a stale workspace slot — plausible garbage instead
+of an error.
+
+`wi` is always a comptime node index, because `node` is a comptime capture inside
+`execNode`. That is what lets a data table select a type, and it was verified
+before the design was committed to: `comptime node.inputs[i]` folds even though
+`Node.inputs` is a slice.
+
+### The `qtag` / `op` invariant is checked at comptime
+
+`qtag` restates what the const op already says, and the two are emitted by
+different code paths — so they can disagree. A hand-edited fixture did exactly
+that (all-`.f64` tags over a node table containing `.cst_f32`), and the two
+readers then disagreed at runtime: the arm sliced the f32 blob while `weightsAt`
+was told f64 and hit the new `unreachable`.
+
+That is now a **compile error**, not a runtime trap:
+
+```zig
+for (g.nodes, 0..) |n, i| {
+    if (tagOfOp(n.op) != g.qtag[i]) @compileError("graph_data: qtag[i] disagrees ...");
 }
 ```
 
-Five arms switch on the weight source today — `.gemm` `lower.zig:732`, `.conv`
-`:768`, `.lstm` `:814`, `.gru` `:841`, `.rnn` `:866`. The const-class ops join
-the skip list (`:381`) and no-op arm (`:419`), and `node_input_at` (`:1081`)
-must name them `unreachable`: falling through returns a stale workspace slot
-with plausible garbage rather than a compile error.
+It also bounds the table length, so `qtag[wi]` can never be an out-of-bounds read.
+
+### What the emitter decides
+
+`_weight_tags` applies one rule: **eligibility** — only the consumer positions the
+five narrow-weight arms read (`gemm`/`conv` at input 1, cells at 1/2). No other arm
+can meet a non-f64 const.
+
+Cells used to be excluded from int8 by a second, **coherence** rule: a cell read W and
+R through one codec, and a per-tensor scale cannot serve two different matrices, so
+both sides were forced onto the same encoding. `la.Cells(CW, CR)` gives each side its
+own codec — `codecW`/`codecR` fall back to the same codec when the argument is a bare
+float type or a single `Quant(..)`, so `rnn_cell(2, 3, f64, ..)` still means "f64 for
+both" and no existing call moved. With that, the coherence rule and the `allow_cells`
+flag are gone and int8 reaches a cell's W and R.
+
+Encode-side guards: **f16 refuses** `|w|max > 65504` instead of baking `inf`;
+**bf16** rounds half-to-even on the low 16 mantissa bits (`(u + 0x7FFF +
+((u>>16)&1)) >> 16`) and keeps f32's exponent range; **int8** is symmetric
+`[-127, 127]` with `s = max|w|/127` and an explicit all-zero guard (`s = 1, q = 0`),
+because a dead output channel is a real case that would otherwise divide by zero.
+
+### Measured: the pruning is real
+
+Same graph (`go2`, 4 gemm weights), three encodings, `-Doptimize=ReleaseFast`:
+
+| encoding | weight blob | `libbase.so` | `.text` | `Quant` types |
+| -------- | ----------- | ------------ | ------- | ------------- |
+| f64 (pre-existing) | — | — | — | 1 |
+| f32 | 753 664 B | 776 360 B | 7 141 B | 1 |
+| f16 | 376 832 B | 399 656 B | 7 253 B | 1 |
+| q8  | 188 416 B | 211 272 B | 7 253 B | 4 |
+
+The blob halves then quarters as predicted. `.text` stays flat across all three,
+i.e. one codec's worth of code, not five. `q8` shows **4** `linalg.Quant`
+instantiations in a Debug build — one per distinct scale, the documented cost of
+the scale riding in the type (f32/f16 show 1).
+
+Pruning was then proven directly, not inferred: replacing the `.q8` prong of
+`codecAt` with `@compileError` left the **f32 and f16 builds green** (the prong is
+never analysed, so no int8 code can exist in those binaries) while refusing the
+q8 build. That is the property the comptime design exists for.
+
+### Measured: accuracy and tick cost (real NN policies)
+
+Three imported policies, one `.so` per encoding (`-Doptimize=ReleaseFast`), driven
+through the C ABI and compared against **the f64 artifact of the same graph** — same
+VM, same arithmetic, so the only difference is weight storage. Error is
+`max|y_q − y| / max|y|` over 16 seeded inputs, 32 ticks (state fed back where the
+graph has one). `f32` is exactly `0.0` on all three, which is the lossless claim
+confirmed on real weights rather than argued.
+
+| policy (arch) | f32 | f16 | bf16 | q8 (cell W/R included) |
+| --- | --- | --- | --- | --- |
+| go2 (MLP, 4×gemm) | 0 | 1.9e-4 | 2.3e-3 | **1.9e-2** |
+| drone_gru (GRU H=128) | 0 | 4.7e-4 | 5.4e-3 | **6.7e-2** |
+| toy_lstm (LSTM H=4) | 0 | 2.1e-4 | 2.8e-3 | 3.5e-3 |
+
+The q8 column moved when cells became eligible. drone_gru's earlier 7.7e-3 covered
+only its 2 outer gemms (118 KB of 709 KB) and left the cell at f64; quantizing the
+cell too is what exposes a per-tensor scale as too coarse for a recurrent matrix —
+see *recurrent cells* below. toy_lstm previously quantized nothing at all and now
+covers its W and R.
+
+Two conclusions the numbers force:
+
+1. **bf16 buys nothing over f16 here** — 8-12× the error for the same bytes. Its
+   only case is range: f16 refuses `|w| > 65504` and bf16 keeps f32's exponent.
+2. **int8 per-tensor is too coarse as-is.** Quantization noise computed directly
+   on the weights is 1.5-2.9% of RMS per-tensor, matching the 1.9% measured end to
+   end, and **per-row dynamic range spans 2.8-10.3×** on these matrices. A
+   per-channel scale would cut that noise to 0.6-1.1% — a 2-3.6× reduction for the
+   same bytes:
+
+   | matrix (go2) | \|w\|max | per-row spread | noise per-tensor → per-channel |
+   | --- | --- | --- | --- |
+   | 512×45 | 0.81 | 5.0× | 1.57% → 0.62% |
+   | 256×512 | 0.52 | 3.4× | 1.49% → 0.78% |
+   | 128×256 | 0.72 | 10.3× | 2.88% → 0.79% |
+   | 12×128 | 0.19 | 3.2× | 1.68% → 1.09% |
+
+Tick cost, same harness, one fixed input, 8 000 iterations after a 300-iteration
+warm-up, the `.so` pre-paged (`MemAvailable` ≈ 4.6 GB):
+
+| policy | f64 | f32 | f16 | bf16 | q8 |
+| --- | --- | --- | --- | --- | --- |
+| go2 | 36.0 µs | 37.1 µs | 41.8 µs | 44.6 µs | 40.7 µs |
+| drone_gru | 15.7 µs | 16.7 µs | 18.8 µs | 20.2 µs | 17.0 µs |
+
+Absolute values include Python/ctypes overhead, so only the ratios are meaningful:
+**decoding costs 10-20% more per tick than reading f64 weights.** The win is
+footprint (4× smaller weights at f16, 8× at int8) and cache residency, not flops.
+bf16 is the slowest per element (u16 shift + bitcast + widen); q8's int→float
+convert is cheaper than that, which is why it beats bf16 on time despite the scale
+multiply.
+
+### Measured: recurrent cells — int8 reaches them, and should not
+
+`Cells(CW, CR)` makes int8 legal on a cell. Measured on the GRU policy through the C
+ABI, 32-tick closed-loop rollouts, with all four matrices now quantized:
+
+| encoding | nodes | rel. error | tick | `.so` |
+| --- | --- | --- | --- | --- |
+| f16 | 4 | 4.7e-4 | 0.89× | 211 944 B |
+| q8 | 4 | 6.7e-2 | 0.84× | 124 232 B |
+| q8x8 | 4 | 9.9e-2 | **1.30×** | 108 776 B |
+
+The interior does reach the cell's contraction — the speedup doubled from the 1.06× it
+managed when only the outer gemms were quantized. That is because `matvecInto`
+quantizes the activation once per matrix: going through `dot` per row would have
+re-quantized it `3H` times and eaten the win.
+
+But 8 bits is too coarse for a cell. The cause is in the weights: `W (384,56)` and
+`R (384,128)` have a **6.4–6.5× per-row spread**, so a per-tensor scale wastes 1.5–1.7
+bits on a median row — twice what the MLP's uniform layers waste. A per-output-row
+scale is the factorable fix (it depends on the output index, so it multiplies out at
+`finish`); simulating it by quantizing each operand inside the reference interpreter:
+
+| matrices quantized | per-tensor | per-row |
+| --- | --- | --- |
+| 2 outer gemms | **7.1e-3** | 1.6e-2 |
+| cell W and R | 6.6e-2 | **3.5e-2** |
+| all four | 7.2e-2 | **4.0e-2** |
+
+Per-row halves the cell's error and *hurts* the gemms, so it is not a general win, and
+4.0e-2 is still ~85× worse than f16's 4.7e-4 for 2× the bytes.
+
+**Recurrent policies stay on f16.** f16 is also ~1.27× *faster* on toy_lstm (its tiny
+weights stop streaming from a cold copy), so on a cell there is no trade to make — int8
+loses on both axes. `Cells()` still earns its place: it removes a latent incoherence
+where one codec read two different matrices, and it is the precondition for a per-row
+cell codec if a policy ever needs one.
+
+### The compute win needs int8 activations — and it is real but local
+
+Storage quantization buys bytes and costs ~10-20% per tick (measured above). The
+actual speed win needs integer arithmetic in the contraction. Measured on this
+host (x86-64, naive i8→i32 widening, `-OReleaseFast`, best of 7):
+
+| matvec 256×512 | per matvec | per MAC |
+| --- | --- | --- |
+| f64 | 92.1 ns | 0.18 ns |
+| i8 × i8 → i32 | **26.6 ns** | **0.052 ns** |
+
+**3.47×**, and that is a floor: the bench widened to i32 and multiplied, rather
+than using `SDOT` (aarch64) or `VPMADDUBSW` (x86). go2's four gemms are 188 416
+MACs ≈ 34 µs at the f64 rate — i.e. essentially the whole 36 µs tick — so a policy
+tick is contraction-bound and the speedup is not diluted by the f64 elementwise
+work. Projection: ~36 µs → ~12 µs.
+
+Critically this does **not** require graph-wide narrow activations. The contained
+version keeps every boundary f64 and changes only the contraction interior:
+
+- quantize the activation into a scratch `i8` buffer at the dot product
+  (`a_scale` = per-row dynamic `max|a|/127` — no calibration data needed);
+- accumulate `i32` (`@Vector(16, i32)` over `@Vector(16, i8)` operands);
+- `finish` becomes `y = (a_scale * w_scale) * acc`, one f64 multiply per output.
+
+So `workspace`, the allocator, every elementwise op and the C ABI are untouched.
+**`assertF64Boundary` survives, restated:** the *boundary* is f64, an *interior* may
+accumulate in i32 when both operands are int8. The i32 accumulator is exact and
+cannot overflow for symmetric int8 until `k ≈ 133 000` (`512 · 127 · 127 = 8.2e6`),
+so no practical k limit.
+
+### Measured: the int8 interior runs, and *which layer* decides the accuracy
+
+`Q8x8` (int8 weights + int8 activations, `i32` interior) is implemented and driven
+through the real C ABI on go2:
+
+| policy | nodes quantized | rel. error | f64 | q8x8 | speedup |
+| --- | --- | --- | --- | --- | --- |
+| go2 (MLP) | 4 | 8.2e-2 | 37.4 µs | 17.9 µs | **2.09×** |
+| drone_gru | 2 | 1.9e-2 | 15.8 µs | 14.9 µs | 1.06× |
+
+The compute win is real and end-to-end. The error needed explaining, so the same
+policy was simulated by overriding the interpreter's `gemm` handler — the simulation
+reproduces the artifact (7.82e-2 vs 8.17e-2 measured), so its numbers are usable.
+
+**One layer carries the whole error.** Quantizing one gemm at a time, error relative
+to the f64 graph over the same inputs:
+
+| gemm | contraction k | error alone | share of MACs |
+| --- | --- | --- | --- |
+| first (`state` → hidden) | 45 | **7.6e-2** | 12% |
+| second | 512 | 1.4e-2 | 70% |
+| third | 256 | 1.5e-2 | 17% |
+| fourth | 128 | 1.9e-2 | 1% |
+
+The first layer's input is the raw observation, and its calibrated peak sits ~4σ
+above typical magnitudes, so one per-tensor scale spends ~2 of 8 bits on headroom
+that is almost never used. The hidden layers are ELU outputs, already O(1) and
+well-conditioned, and quantize cleanly.
+
+**Scale strategies, measured** (all four over the same 32 held-out inputs):
+
+| weight scale | activation scale | factors out? | rel. error |
+| --- | --- | --- | --- |
+| per-tensor | dynamic per-tensor (implemented) | yes | 7.8e-2 |
+| per-**column**, folded from a per-feature act scale | static per-feature | yes | **1.4e-1 — worse** |
+| per-output-channel | dynamic per-tensor | yes | 8.9e-2 |
+| per-output-channel | static calibrated | yes | 7.3e-2 |
+
+The per-feature idea is recorded here because it *looks* right and is not: folding a
+per-feature activation scale into the weights gives every column the same absolute
+weight step, so columns whose features have a small range lose weight precision. It
+moves error rather than removing it. And note what *does* factor: a scale may depend
+on the contraction index `k` or on the output index `j` only if `finish` can apply it
+as one multiply — `j` is fine (per-output channel), `k` is not, except through the
+weight fold that just failed.
+
+**The lever is layer selection, not scaling.** Quantizing every gemm *except the
+first*:
+
+| configuration | rel. error | MACs in the int8 interior |
+| --- | --- | --- |
+| all four, per-channel W + calibrated act | 7.3e-2 | 100% |
+| all four, per-tensor W + dynamic act (today) | 7.8e-2 | 100% |
+| **all but the first, per-tensor W + dynamic act** | **2.8e-2** | **88%** |
+| all but the first, per-channel W + calibrated act | 2.6e-2 | 88% |
+
+Skipping the worst-conditioned layer costs 12% of the MACs and recovers two thirds of
+the error; the remaining 0.9-point gap between the two scale strategies is not worth a
+calibration pipeline. So **a per-node opt-in is the first-order feature**, and
+declared/calibrated activation ranges are a later refinement on top of it.
 
 ## Invariants
 
-1. **Accumulation stays f64**, reduction order unchanged → oracle B keeps its
-   `1e-12` / `1e-9` tolerance with no widening (`verification/oracle.py`).
+1. **Accumulation stays f64 for every float storage**, reduction order unchanged →
+   oracle B keeps its `1e-12` / `1e-9` tolerance with no widening
+   (`verification/oracle.py`). The one exception is an int8×int8 contraction, where
+   the interior accumulates `i32` (exact) and requantizes once — the *boundary* is
+   still f64.
 2. **Activation side stays f64.** `conv.zig:184` im2col and `pool.zig:207` are
    untouched; tier 1 quantizes *storage only*.
 3. **`SIMD_VL` (`:59`) and `SIMD_MIN_K` (`:67`)** stay pinned to f64 while
@@ -194,12 +483,12 @@ with plausible garbage rather than a compile error.
 
 ## Out of scope for this tier
 
-Python serializer / `_op_enum_names` / blob emission, the graph manifest's
-`float_type` field (`lower_zig.py:563`, `stamp.py:155`), the fidelity gate
-(interpret-unquantized vs interpret-lossy) and `[compile].fidelity_tol`,
-block + affine **reserved**: `blk` is still refused, fp8, and any Cake ABI
-change. Those are a separate plan; this one is verifiable with `zig build test`
-alone.
+The scenario TOML knob, the fidelity gate (interpret-unquantized vs
+interpret-lossy) and `[compile].fidelity_tol`, per-channel scale, block decoding
+(`blk` is still refused), fp8, and any Cake ABI change. The graph manifest's
+`float_type` field (`lower_zig.py`, `stamp.py`) stays `"f64"` on purpose: it
+describes the arithmetic, and the arithmetic is still f64 — the weight encoding is
+reported separately as `weight_encoding` / `nodes_quantized`.
 
 ### Why quantized *activations* are not one more codec
 
@@ -218,30 +507,49 @@ Three things stand between here and W8A8, and none of them is a codec:
    `cholesky` and `.solve_qp` must stay f64, so the graph splits into quantized
    and f64 regions with requantization boundaries between them.
 
-## Blocked: what steps 4-7 need
+## What is deferred
 
-Binding the new encodings in the VM needs **bytes that only the emitter can
-produce**, so the runtime half stops at the kernels:
+The **runtime + emitter half is done** and needs no `tests/` permission any more:
 
-1. `graph_data.zig` is generated (`AGENTS.md`: never hand-edit). A `QTag` +
-   `scale_of` table and the int8/f16/bf16 blobs are `lower_zig.py` output, so
-   they arrive with the deferred Python plan.
-2. Naming `.cst_f16` / `.cst_bf16` / `.cst_q8` in `lower.zig`'s switch breaks the
-   **six** frozen fixture `Op` enums (`tests/lower_fixture_graph.zig` plus the
-   five `tests/graphs/*_graph.zig`) — deliberately, per that fixture's own schema
-   contract, and a `tests/` write is outside build mode's write scope.
-3. The Python-free quantized-fixture assertion (step 5) is likewise a `tests/`
-   write.
+- `lower_zig(weight_encoding=...)` (`f64` / `f32` / `f16` / `bf16` / `q8`,
+  default `f32` = today's behaviour) quantizes the eligible const set, writes one
+  typed sidecar blob per encoding, and emits `QTag` / `qtag` / `scale_of` plus the
+  manifest fields (`weight_encoding`, `nodes_quantized`, the three blob sizes).
+- The six fixture `Op` mirrors carry the three new structural ops; the hand
+  fixture also carries a real `.cst_q8` gemm, so the int8 path is asserted under
+  plain `zig build test` with no Python and no `.so`.
 
-What *is* verified today: the codec, all five kernels and the three cells, plus
-`codecOf` compatibility with the bare-float spelling. `zig build test` reports
-**98/98** and `tests/test_zig_lowering.py` **102 passed / 2 skipped**, i.e. the
-five frozen fixture oracles (go2 gemm, toy_lstm, drone_gru, kf_lqr, mpc) agree
-bit-for-bit, so the refactor changed no arithmetic.
+Still deferred, deliberately:
+
+1. **The scenario TOML knob.** Nothing selects a non-default encoding from a
+   scenario yet; `weight_encoding` is a `lower_zig` argument. That is the plumbing
+   tier, and it is where `[compile].weight_encoding` belongs.
+2. **The fidelity gate.** `src/shinro/verification/` has gate A (interpret vs
+   numpy, tol 0.0) and oracle B (`.so` vs interpret, 1e-12) but **no
+   `fidelity.py`**, and both existing gates compare against the *dequantized*
+   graph — so accuracy loss is invisible to them. Only interpret-on-original-f64
+   vs interpret-on-dequantized catches a wrong scale, and that must land in the
+   same change as the first lossy scheme going out of the door, never after.
+3. **Per-output-row scale — measured, and demoted.** The static noise table promised
+   2-3.6× less reconstruction noise, but end to end it is 7.8e-2 → 7.3e-2 on the MLP
+   (nothing), 6.6e-2 → 3.5e-2 on the cell, and *worse* on the outer gemms
+   (7.1e-3 → 1.6e-2). Per-tensor reconstruction noise is not the metric that matters.
+   If it is ever built it needs a runtime `scales: []const f64` operand indexed by
+   output row and a `scales_q8.bin` sidecar — `Q8(scale)` stops being comptime there.
+4. **int8 on recurrent cells — landed, measured, not adopted.** `Cells(CW, CR)` closed
+   the gap, and the measurement closed the case: 6.7e-2 storage and 9.9e-2 interior
+   against f16's 4.7e-4, with per-row scales recovering only to 4.0e-2.
+5. **Block decoding** (`blk` is still refused) and **fp8** (Zig has no `f8`; a
+   256-entry LUT would be the implementation).
 
 ## Why this order
 
 f16 establishes the 2-byte blob and the codec; int8 is the accuracy-per-byte
-winner (≈ bf16's error at half the bytes); bf16 then shares f16's `u16` blob and
-drops the scale, costing about 15 lines. Accuracy ranking to confirm: f16 ~4×
-tighter than bf16 ≈ int8.
+candidate; bf16 then shares f16's `u16` blob and drops the scale, costing about 15
+lines.
+
+Measured ranking, which corrects the guess this section used to carry:
+**f16 > bf16 ≈ int8 (per-tensor)**, with f16 8-12× tighter than bf16 at the same
+byte count. So the order was right for engineering reasons but wrong about the
+accuracy story: f16 is the safe default, bf16 is a range fallback rather than a
+peer, and int8 needs per-channel scale before it is worth adopting on an MLP.

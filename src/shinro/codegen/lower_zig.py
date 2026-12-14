@@ -73,6 +73,9 @@ from shinro.codegen.tracing import Graph, Node
 _FLOAT_BYTES = 8
 #: f32 bytes, for the manifest's f32 weight-blob metric.
 _FLOAT32_BYTES = 4
+# f16 and bf16 are both two bytes; bf16 ships as its u16 code because Zig has no
+# bf16 type.
+_FLOAT16_BYTES = 2
 
 #: The op -> Zig VM mapping is fully schema-driven; const/input/output declare
 #: their ``cst``/``inp``/``out`` renames in ``ops.py``. Only their ``aux``
@@ -87,6 +90,7 @@ def lower_zig(
     *,
     fold: bool = True,
     reuse: bool = True,
+    weight_encoding: str = "f32",
 ) -> None:
     """Serialize a composed graph into a Zig data table at ``out_path``.
 
@@ -166,23 +170,13 @@ def lower_zig(
         for pos, src in enumerate(cnode.inputs):
             consumers.setdefault(int(src), []).append((ci, pos))
 
-    # A const node is baked into const_blob_f32 (instead of const_blob) when it
-    # is f32-exact and only used as a contraction weight — a gemm's B (position
-    # 1) or a recurrent cell's W/R (positions 1/2). const_offsets carries the
-    # blob offset plus that dtype choice, so the VM selects the mixed-dtype
-    # kernel at comptime. This halves the per-tick weight bytes while the kernel
-    # widens each lane in a register, so the f64 result is unchanged.
-    #
-    # Coherence: a cell reads BOTH W and R from whichever blob they were baked
-    # into, so the two must agree on the dtype — if only one is f32-eligible,
-    # both stay f64 (otherwise one side would be read from the wrong blob).
-    f32_nodes = {i for i, n in enumerate(g.nodes) if n.op == "const" and _is_f32_weight(i, n, consumers, g)}
-    for n in g.nodes:
-        if n.op in ("lstm", "gru", "rnn"):
-            w_i, r_i = int(n.inputs[1]), int(n.inputs[2])
-            if (w_i in f32_nodes) != (r_i in f32_nodes):
-                f32_nodes.discard(w_i)
-                f32_nodes.discard(r_i)
+    # Which storage encoding each const got, and the int8 scales. A const stays on
+    # the f64 blob unless its consumers are one of the five arms that can read a
+    # narrow weight (and, for f32, unless it is f32-exact — that path promises no
+    # loss). The resulting tag rides in the emitted `qtag` table, so the VM picks
+    # the codec at comptime and one graph instantiates one kernel per encoding.
+    # See _weight_tags for the eligibility and coherence rules.
+    tags, scales = _weight_tags(g, consumers, weight_encoding)
 
     # --- output port packing: separate zero-indexed offsets per buffer ---
     # `outputs` and `state_out` are separate C-ABI buffers, so each needs its
@@ -205,9 +199,15 @@ def lower_zig(
     # of truth consumed by both the emitted table and the manifest.
     const_blob: list[float] = []
     const_blob_f32: list[float] = []
+    const_blob_f16: list[float] = []
+    const_blob_bf16: list[int] = []
+    const_blob_q8: list[int] = []
     tables: dict[str, list[float]] = {name: [] for name in vm_schema.table_names()}
     encodings: list[tuple[str, int]] = [
-        _encode_node(g, i, node, f32_nodes, input_offsets, cg, tables, const_blob, const_blob_f32)
+        _encode_node(
+            g, i, node, tags, scales, input_offsets, cg, tables,
+            const_blob, const_blob_f32, const_blob_f16, const_blob_bf16, const_blob_q8,
+        )
         for i, node in enumerate(g.nodes)
     ]
 
@@ -246,6 +246,25 @@ def lower_zig(
         vm_op, aux = encodings[i]
         lines.append("    " + _node_line(node, vm_op, aux) + ",")
     lines.append("};")
+    lines.append("")
+    # --- weight storage encoding, one entry per node ---
+    # Dense and indexed by node, so a consumer can ask "what encoding did input 1
+    # get?" with a bare node index and no lookup table. `f64` covers every node
+    # that is not a narrow constant, including all non-const nodes, so the tables
+    # are always exactly `nodes.len` long and `qtag[wi]` can never be an
+    # out-of-bounds read in the VM.
+    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8 };")
+    lines.append("")
+    lines.append(
+        "pub const qtag = [_]QTag{"
+        + " ".join(f".{tags.get(i, 'f64')}," for i in range(len(g.nodes)))
+        + "};"
+    )
+    lines.append(
+        "pub const scale_of = [_]f64{"
+        + _zig_floats([scales.get(i, 1.0) for i in range(len(g.nodes))])
+        + "};"
+    )
     lines.append("")
     # --- baked numeric blobs → raw sidecars + @embedFile ---
     # Both blobs leave the generated source: the f64 constants (NN biases,
@@ -300,6 +319,36 @@ def lower_zig(
     else:
         _remove_stale(out_dir, weights_bin)
         lines.append("pub const const_blob_f32 = [_]f32{};")
+
+    # The quantized weight blobs follow the same discipline as the two above: a raw
+    # little-endian sidecar, embedded as a POINTER (never an array value) with an
+    # align(1) pointee, because @embedFile promises no alignment. Each encoding has
+    # its own file so its element type is unambiguous.
+    blob_specs = [
+        ("f16", const_blob_f16, "<f2", "f16", np.asarray(const_blob_f16, dtype="<f2")),
+        ("bf16", const_blob_bf16, "<u2", "u16", np.asarray(const_blob_bf16, dtype="<u2")),
+        ("q8", const_blob_q8, "i1", "i8", np.asarray(const_blob_q8, dtype="i1")),
+    ]
+    stems = {
+        "f16": f"{stem}_weights16.bin",
+        "bf16": f"{stem}_weights_bf16.bin",
+        "q8": f"{stem}_weights_q8.bin",
+    }
+    view_names = {"f16": "const_blob_f16", "bf16": "const_blob_bf16", "q8": "const_blob_q8"}
+    for enc, vals, dtype, zig_t, _arr in blob_specs:
+        bin_name = stems[enc]
+        if vals:
+            with open(os.path.join(out_dir, bin_name), "wb") as f:
+                f.write(np.asarray(vals).astype(dtype).tobytes(order="C"))
+            lines.append(f'const _{enc}_bytes = @embedFile("{bin_name}");')
+            lines.append(
+                f"const _{enc}: *align(1) const [{len(vals)}]{zig_t} = @ptrCast(_{enc}_bytes);"
+            )
+            lines.append(f"pub const {view_names[enc]}: []align(1) const {zig_t} = _{enc};")
+        else:
+            _remove_stale(out_dir, bin_name)
+            lines.append(f"pub const {view_names[enc]} = [_]{zig_t}{{}};")
+    lines.append("")
     # Per-op f64 scalar/array tables, declared unconditionally (empty when the
     # graph has no node of that op). The VM only references a table from the
     # switch arm of its op, which is comptime-skipped when absent.
@@ -315,6 +364,14 @@ def lower_zig(
     manifest = _graph_manifest(
         cg, buf_len, len(const_blob), len(const_blob_f32), offsets, encodings, input_offsets, live
     )
+    manifest["weight_encoding"] = weight_encoding
+    manifest["nodes_quantized"] = len(tags)
+    manifest["const_blob_f16_len"] = len(const_blob_f16)
+    manifest["const_blob_f16_bytes"] = len(const_blob_f16) * _FLOAT16_BYTES
+    manifest["const_blob_bf16_len"] = len(const_blob_bf16)
+    manifest["const_blob_bf16_bytes"] = len(const_blob_bf16) * _FLOAT16_BYTES
+    manifest["const_blob_q8_len"] = len(const_blob_q8)
+    manifest["const_blob_q8_bytes"] = len(const_blob_q8)
     if provenance:
         manifest["provenance"] = provenance
     manifest_path = os.path.splitext(out_path)[0] + "_manifest.json"
@@ -330,12 +387,16 @@ def _encode_node(
     g: Graph,
     i: int,
     node: Node,
-    f32_nodes: set[int],
+    tags: dict[int, str],
+    scales: dict[int, float],
     input_offsets: dict[str, int],
     cg: ComposedGraph,
     tables: dict[str, list[float]],
     const_blob: list[float],
     const_blob_f32: list[float],
+    const_blob_f16: list[float],
+    const_blob_bf16: list[int],
+    const_blob_q8: list[int],
 ) -> tuple[str, int]:
     """Encode one graph node as its Zig ``(vm_op, aux)`` pair.
 
@@ -352,22 +413,45 @@ def _encode_node(
         g: The composed graph being serialized.
         i: Node index in ``g.nodes``.
         node: The node to encode.
-        f32_nodes: Const node indices baked into ``const_blob_f32``.
+        tags: Const node index → its narrow storage encoding (absent ⇒ f64).
+        scales: Const node index → its int8 dequantization scale.
         input_offsets: Input port name → offset in the packed input buffer.
         cg: The composed graph (for the ``outputs``/``state_outputs`` order).
         tables: Per-op f64 tables, mutated in place (pre-seeded with all names).
         const_blob: f64 constants blob, appended in place.
         const_blob_f32: f32 contraction-weights blob, appended in place.
+        const_blob_f16: f16 weight blob, appended in place.
+        const_blob_bf16: bf16 weight codes, appended in place.
+        const_blob_q8: int8 weight codes, appended in place.
 
     Returns:
         The ``(vm_op, aux)`` pair for the node.
     """
     if node.op == "const":
         vals = np.asarray(node.attrs["value"], dtype=np.float64).ravel()
-        if i in f32_nodes:
+        # Each encoding gets its own sidecar blob, so a node's `aux` is an element
+        # offset into exactly one typed view and the VM never has to know a width
+        # at runtime. A tag is only ever set for a const whose consumers can read
+        # that blob (see _weight_tags), so this cannot strand a value.
+        tag = tags.get(i, "f64")
+        if tag == "f32":
             off = len(const_blob_f32)
             const_blob_f32.extend(vals.tolist())
             return "cst_f32", off
+        if tag == "f16":
+            off = len(const_blob_f16)
+            const_blob_f16.extend(_quantize_f16(vals).tolist())
+            return "cst_f16", off
+        if tag == "bf16":
+            off = len(const_blob_bf16)
+            const_blob_bf16.extend(int(x) for x in _quantize_bf16(vals))
+            return "cst_bf16", off
+        if tag == "q8":
+            # The int8 codes ship in their own blob, one per-tensor scale riding
+            # in `scale_of`; the VM reads both through the tag.
+            off = len(const_blob_q8)
+            const_blob_q8.extend(int(x) for x in _quantize_int8(vals, scales[i]))
+            return "cst_q8", off
         off = len(const_blob)
         const_blob.extend(vals.tolist())
         return "cst", off
@@ -447,16 +531,23 @@ def _flag_bits(node: Node, spec: vm_schema.VmOp) -> int:
 def _op_enum_names() -> list[str]:
     """Derive the emitted Zig ``Op`` enum from the registry.
 
-    Includes the structural port variants (``cst``/``cst_f32``/``inp``/``out``)
-    and every registered op's VM name (renamed ops included). This is what makes
-    adding an op turnkey: the enum can never drift from the registered set, and a
-    missing ``lower.zig`` switch arm fails the Zig build with an exhaustive-switch
-    error rather than silently mis-lowering.
+    Includes the structural port variants (``cst``/``cst_f32``/``cst_f16``/
+    ``cst_bf16``/``cst_q8``/``inp``/``out``) and every registered op's VM name
+    (renamed ops included). This is what makes adding an op turnkey: the enum can
+    never drift from the registered set, and a missing ``lower.zig`` switch arm
+    fails the Zig build with an exhaustive-switch error rather than silently
+    mis-lowering.
+
+    The quantized constants are *storage selectors*, not ops: they name which
+    sidecar blob a const node's bytes live in, and they never reach the
+    interpreter or the composed graph. They stay out of ``OP_HANDLERS`` for that
+    reason — :func:`_encode_node` is the only producer.
     """
-    names = {"cst_f32"}
+    structural = ["cst", "cst_f32", "cst_f16", "cst_bf16", "cst_q8"]
+    names = set(structural[1:])
     for op in OP_HANDLERS:
         names.add(vm_schema.vm_op_name(op))
-    return ["cst", "cst_f32"] + sorted(n for n in names if n not in ("cst", "cst_f32"))
+    return structural + sorted(n for n in names if n not in structural)
 
 
 def _node_line(node: Node, vm_op: str, aux: int) -> str:
@@ -687,16 +778,49 @@ def _remove_stale(directory: str, name: str) -> None:
         os.remove(path)
 
 
-def _is_f32_weight(node_index: int, node: Node, consumers: dict[int, list[tuple[int, int]]], g: Graph) -> bool:
-    """Whether a constant can be baked as f32 (the contraction-weight fast path).
+# ─── weight storage encodings ────────────────────────────────────────────────
+#
+# Tier 1 quantizes **storage only**: the weight bytes are baked narrower, the
+# arithmetic stays f64 at the port. Which encoding a const got is a build-time
+# decision recorded in the emitted ``qtag`` table, and ``lower.zig`` maps that tag
+# to a comptime codec (see docs/runtime-quant-codec.md) — so a graph that uses one
+# encoding instantiates one kernel and the others are dead-code-eliminated.
+#
+# The tag names match the emitted ``QTag`` enum members.
 
-    True when every element round-trips through f32 exactly — the case for a
-    model's float32 initializers, which the importer only widened — and every
-    consumer is a contraction reading it as a weight operand: a ``gemm``'s B
-    (input position 1), a ``conv``'s weight (position 1), or a recurrent cell's
-    W/R (positions 1/2). That bounds the mixed-dtype path to those VM arms, so
-    no other arm sees a ``cst_f32`` node. A cell's bias B (position 3) is left on
-    the f64 blob — it is tiny.
+_WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8")
+
+# f16 is IEEE binary16: max finite 65504, and the smallest normal is 6.1e-5.
+# Anything outside the finite range is refused rather than allowed to become inf,
+# and a value that would land in the subnormals is allowed (it costs precision,
+# not correctness).
+_F16_MAX = 65504.0
+
+# bf16 rounding is round-to-nearest-even on the truncation of f32's low 16 mantissa
+# bits. Doing it in one integer expression is the standard trick and, unlike
+# numpy's float16 cast, has no dependency on a dtype numpy may not provide.
+_BF16_ROUND = 0x7FFF
+
+
+def _is_contraction_weight(
+    node_index: int,
+    node: Node,
+    consumers: dict[int, list[tuple[int, int]]],
+    g: Graph,
+    *,
+    allow_cells: bool = True,
+) -> bool:
+    """Whether a constant is only ever read as a contraction's weight operand.
+
+    Bounds the mixed-storage paths to the five VM arms that can consume a narrow
+    weight — ``gemm``'s B (input position 1), ``conv``'s weight (position 1), and a
+    recurrent cell's W/R (positions 1/2) — so no other arm can ever see a
+    non-f64 constant. A cell's bias B (position 3) deliberately stays on the f64
+    blob: it is tiny.
+
+    ``allow_cells=False`` excludes the recurrent cells, which is what the int8
+    path needs: a cell reads W and R through *one* codec, and one codec carries one
+    scale, so a per-tensor scale cannot serve two different matrices.
     """
     uses = consumers.get(node_index)
     if not uses:
@@ -709,8 +833,125 @@ def _is_f32_weight(node_index: int, node: Node, consumers: dict[int, list[tuple[
         # the weight-halving the seam exists for never happened.
         if cop in ("gemm", "conv") and pos == 1:
             continue
-        if cop in ("lstm", "gru", "rnn") and pos in (1, 2):
+        if allow_cells and cop in ("lstm", "gru", "rnn") and pos in (1, 2):
             continue
+        return False
+    return True
+
+
+def _is_f32_weight(node_index: int, node: Node, consumers: dict[int, list[tuple[int, int]]], g: Graph) -> bool:
+    """Whether a constant can be baked as f32 (the contraction-weight fast path).
+
+    The f32 path is a *lossless* storage swap — f32 is narrower than the f64
+    arithmetic but wide enough that every value round-trips exactly — so it
+    demands both the consumer-position contract and f32-exactness. A lossy
+    encoding (f16/bf16/int8) makes no such promise, which is why it does not test
+    exactness: its error is the quantization itself.
+    """
+    if not _is_contraction_weight(node_index, node, consumers, g):
         return False
     vals = np.asarray(node.attrs["value"], dtype=np.float64).ravel()
     return bool(np.array_equal(vals.astype(np.float32).astype(np.float64), vals))
+
+
+def _quantize_f16(vals: np.ndarray) -> np.ndarray:
+    """Round to IEEE binary16. Refuses values f16 cannot hold rather than emitting inf."""
+    if vals.size:
+        peak = float(np.abs(vals).max())
+        if not np.isfinite(peak) or peak > _F16_MAX:
+            raise ValueError(
+                f"f16 weight: |w|max = {peak!r} exceeds the f16 finite range "
+                f"({_F16_MAX}) — lowering it would bake inf into the artifact. "
+                f"Pick a scheme with more range (bf16) or rescale the weights."
+            )
+    return vals.astype(np.float16)
+
+
+def _quantize_bf16(vals: np.ndarray) -> np.ndarray:
+    """Round to bfloat16, returned as the u16 code (Zig has no bf16 type).
+
+    Round-to-nearest-even on the truncation of f32's low 16 mantissa bits. f32's
+    exponent range is kept, so unlike f16 there is no range failure to refuse.
+    """
+    u = vals.astype(np.float32).view(np.uint32).astype(np.uint64)
+    rounded = (u + _BF16_ROUND + ((u >> 16) & 1)) >> 16
+    return (rounded & 0xFFFF).astype(np.uint16)
+
+
+def _int8_scale(vals: np.ndarray) -> float:
+    """Symmetric per-tensor scale: ``max|w| / 127``, with the all-zero guard.
+
+    An all-zero tensor gives ``m = 0``; dividing by that scale would be inf/NaN,
+    so it maps to ``scale = 1.0, q = 0`` — the only representation that decodes
+    back to zero. A dead output channel or a pruned head produces exactly this.
+    """
+    if not vals.size:
+        return 1.0
+    peak = float(np.abs(vals).max())
+    if not np.isfinite(peak):
+        raise ValueError("int8 weight: non-finite value in the tensor")
+    return peak / 127.0 if peak > 0.0 else 1.0
+
+
+def _quantize_int8(vals: np.ndarray, scale: float) -> np.ndarray:
+    """Symmetric int8: ``q = clamp(rint(x / s), -127, 127)``.
+
+    Round-to-nearest-even (``np.rint``, not ``floor(x + 0.5)``, which biases every
+    value up by half a step and shows up as a DC shift in a controller). The
+    symmetric ``[-127, 127]`` range is what makes the error bound symmetric on both
+    sides of zero; ``+/-128`` would spend one level on asymmetry.
+    """
+    return np.clip(np.rint(vals / scale), -127, 127).astype(np.int8)
+
+
+def _weight_tags(
+    g: Graph,
+    consumers: dict[int, list[tuple[int, int]]],
+    encoding: str,
+) -> tuple[dict[int, str], dict[int, float]]:
+    """Decide the storage encoding of every const node, and the int8 scale.
+
+    Returns ``(tags, scales)``: ``tags[i]`` is one of ``_WEIGHT_ENCODINGS[1:]`` for
+    a const node that gets a narrower blob (absent ⇒ f64), and ``scales[i]`` is the
+    per-tensor dequantization scale (only int8 uses one).
+
+    Two rules keep ``lower.zig`` sound:
+
+    - **Eligibility.** Only the consumer positions the five narrow-weight arms read,
+      so no other arm can meet a non-f64 const.
+    - **Coherence.** A recurrent cell reads W and R through *one* codec, so both
+      must carry the same encoding; if only one is eligible, both stay f64. Without
+      this, one side would be read out of the wrong blob and the result would be
+      plausible garbage rather than an error.
+    """
+    if encoding not in _WEIGHT_ENCODINGS:
+        raise ValueError(
+            f"unknown weight encoding {encoding!r} — expected one of {', '.join(_WEIGHT_ENCODINGS)}"
+        )
+    if encoding == "f64":
+        return {}, {}
+
+    tags: dict[int, str] = {}
+    scales: dict[int, float] = {}
+    for i, n in enumerate(g.nodes):
+        if n.op != "const":
+            continue
+        allow_cells = encoding != "q8"
+        if encoding == "f32":
+            eligible = _is_f32_weight(i, n, consumers, g)
+        else:
+            eligible = _is_contraction_weight(i, n, consumers, g, allow_cells=allow_cells)
+        if not eligible:
+            continue
+        tags[i] = encoding
+        if encoding == "q8":
+            scales[i] = _int8_scale(np.asarray(n.attrs["value"], dtype=np.float64).ravel())
+
+    for n in g.nodes:
+        if n.op in ("lstm", "gru", "rnn"):
+            w_i, r_i = int(n.inputs[1]), int(n.inputs[2])
+            if (w_i in tags) != (r_i in tags) or tags.get(w_i) != tags.get(r_i):
+                for k in (w_i, r_i):
+                    tags.pop(k, None)
+                    scales.pop(k, None)
+    return tags, scales

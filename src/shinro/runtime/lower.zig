@@ -317,7 +317,39 @@ pub fn Vm(comptime Ctx: type) type {
     const sm = if (g.has_solve_qp) Ctx.sm else struct {};
     const qp = if (g.has_solve_qp) Ctx.qp else struct {};
 
+
     return struct {
+        /// The encoding a const-class op *is*, so the `qtag` table can be checked
+        /// against the node table it annotates.
+        fn tagOfOp(op: g.Op) g.QTag {
+            return switch (op) {
+                .cst => .f64,
+                .cst_f32 => .f32,
+                .cst_f16 => .f16,
+                .cst_bf16 => .bf16,
+                .cst_q8 => .q8,
+                else => .f64,
+            };
+        }
+
+        comptime {
+            // `qtag` restates what the const op already says, and the two are emitted
+            // by different code paths — so a table that disagrees with the node table
+            // would make `weightsAt` read one blob while the arm sliced another. A
+            // hand-edited fixture got exactly that wrong and produced a runtime
+            // `unreachable` (before that, a stale workspace slot: plausible garbage).
+            // Check the invariant once, at comptime, and refuse to build.
+            if (g.qtag.len != g.nodes.len)
+                @compileError("graph_data: qtag must be dense — one entry per node");
+            for (g.nodes, 0..) |n, i| {
+                if (tagOfOp(n.op) != g.qtag[i])
+                    @compileError(std.fmt.comptimePrint(
+                        "graph_data: qtag[{d}] is .{s} but node {d} is .{s}",
+                        .{ i, @tagName(g.qtag[i]), i, @tagName(n.op) },
+                    ));
+            }
+        }
+
         /// Per-tick workspace: every node's output slot is a slice of `workspace`,
         /// addressed by `g.offsets`. Declared at container scope rather than as a
         /// local in `step` so its size — `g.buf_len` f64, tens of MiB for large
@@ -378,7 +410,7 @@ pub fn Vm(comptime Ctx: type) type {
                 // and consumers read it in place (node_input_at / the contraction arms).
                 // Skipping them keeps buf_len to the real working set and means no slice
                 // is ever taken at a const node's (unused) offset.
-                if (node.op == .cst or node.op == .cst_f32) continue;
+                if (node.op == .cst or node.op == .cst_f32 or node.op == .cst_f16 or node.op == .cst_bf16 or node.op == .cst_q8) continue;
                 execNode(idx, inputs, outputs, state_out);
             }
         }
@@ -416,7 +448,7 @@ pub fn Vm(comptime Ctx: type) type {
 
             switch (node.op) {
                 // Unreachable (consts are skipped above); kept for exhaustiveness.
-                .cst, .cst_f32 => {},
+                .cst, .cst_f32, .cst_f16, .cst_bf16, .cst_q8 => {},
                 .inp => {
                     for (0..node.rows * node.cols) |j| out[j] = inputs[node.aux + j];
                 },
@@ -714,8 +746,8 @@ pub fn Vm(comptime Ctx: type) type {
                 .gemm => {
                     const a = node_input(g.nodes[0..], node, &workspace);
                     const c = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
+                    const wi = comptime node.inputs[1];
                     const a_n = g.nodes[node.inputs[0]];
-                    const b_n = g.nodes[node.inputs[1]];
                     const c_n = g.nodes[node.inputs[2]];
                     const alpha = g.gemm_alpha[node.aux / 2];
                     const beta = g.gemm_beta[node.aux / 2];
@@ -724,18 +756,11 @@ pub fn Vm(comptime Ctx: type) type {
                     const m = if (node.vec) 1 else node.rows;
                     const k = if (a_n.vec) a_n.rows else a_n.cols;
                     const n = if (node.vec) node.rows else node.cols;
-                    // The weight operand's dtype is a comptime property of its
-                    // source node: an f32-exact weight baked into const_blob_f32
-                    // selects the mixed-dtype kernel, which widens each weight to
-                    // f64 inside the vector lane. The accumulation is still f64, so
-                    // the result is unchanged while the weight bytes are halved.
-                    if (b_n.op == .cst_f32) {
-                        const b32 = g.const_blob_f32[b_n.aux..][0 .. b_n.rows * b_n.cols];
-                        la.gemmInto(out, m, k, n, alpha, beta, rb, la.F32, a, b32, c, clen);
-                    } else {
-                        const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        la.gemmInto(out, m, k, n, alpha, beta, rb, la.F64, a, b, c, clen);
-                    }
+                    // The weight operand's storage encoding is a comptime property
+                    // of its source node: `codecAt` turns the baked tag into the
+                    // kernel's codec type and `weightsAt` reads the blob that tag
+                    // chose. One arm, one kernel per encoding present in the graph.
+                    la.gemmInto(out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi, &workspace), c, clen);
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
                 // conv.Conv2d (im2col → the channel-major contraction), with
@@ -748,9 +773,9 @@ pub fn Vm(comptime Ctx: type) type {
                 .conv => {
                     const x = node_input(g.nodes[0..], node, &workspace);
                     const b = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                    const w_n = g.nodes[node.inputs[1]];
                     const b_n = g.nodes[node.inputs[2]];
                     const C = ConvType(g, node);
+                    const wi = comptime node.inputs[1];
 
                     // Writes this node's workspace slot directly, like the
                     // `.matmul`/`.gemm` arms above and `.pool` below. A single
@@ -762,16 +787,19 @@ pub fn Vm(comptime Ctx: type) type {
                     // alias `x`/`w`/`b`: all three are inputs of this node, so the
                     // live-interval allocator never reuses their slots for it.
                     //
-                    // An f32-exact weight baked into const_blob_f32 selects the
-                    // mixed-dtype path — node_input_at knows only .cst, so the f32
-                    // blob is sliced here exactly as in the .gemm arm.
-                    if (w_n.op == .cst_f32) {
-                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                        C.forwardInto(la.F32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
-                    } else {
-                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        C.forwardInto(la.F64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
-                    }
+                    // The weight's storage encoding, exactly as in the .gemm arm:
+                    // `codecAt` picks the kernel's codec from the baked tag and
+                    // `weightsAt` reads the blob that tag chose. node_input_at knows
+                    // only .cst, so a narrow weight can never arrive by accident.
+                    C.forwardInto(
+                        codecAt(wi),
+                        x,
+                        weightsAt(wi, &workspace),
+                        b,
+                        b_n.rows * b_n.cols,
+                        conv_scratch[0..C.cols_len],
+                        out,
+                    );
                 },
                 // .pool — max/average pooling: one window reduction per output
                 // position over pool.Pool2d, with 1-D as the h = 1 case. One
@@ -800,7 +828,6 @@ pub fn Vm(comptime Ctx: type) type {
                     const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
                     const c_prev = node_input_at(g.nodes[0..], node.inputs[5], &workspace);
                     const w_n = g.nodes[node.inputs[1]];
-                    const r_n = g.nodes[node.inputs[2]];
                     const x_n = g.nodes[node.inputs[0]];
                     const H = comptime w_n.rows / 4;
                     const I = comptime x_n.rows * x_n.cols;
@@ -809,26 +836,30 @@ pub fn Vm(comptime Ctx: type) type {
                         if (w_n.cols != I) @compileError("lstm: W (4H, I) input width must match the activation width");
                         if (node.rows * node.cols != 2 * H) @compileError("lstm: output slot must be 2*H ([h_next ‖ c_next])");
                     }
-                    // W and R always share a blob (the lowerer keeps them coherent),
-                    // so one comptime dtype choice driven by W's op serves both.
-                    if (w_n.op == .cst_f32) {
-                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                        const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                        const res = la.lstm_cell(H, I, la.F32, x, w32, r32, b, h_prev, c_prev);
-                        for (0..node.rows * node.cols) |j| out[j] = res[j];
-                    } else {
-                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const res = la.lstm_cell(H, I, la.F64, x, w, r, b, h_prev, c_prev);
-                        for (0..node.rows * node.cols) |j| out[j] = res[j];
-                    }
+                    // W and R carry the same encoding (the lowerer keeps them
+                    // coherent) and a codec carries one scale, so one comptime choice
+                    // serves both — if they ever disagreed, this would be a type error
+                    // rather than a read from the wrong blob.
+                    const wi = comptime node.inputs[1];
+                    const ri = comptime node.inputs[2];
+                    const res = la.lstm_cell(
+                        H,
+                        I,
+                        codecAt(wi),
+                        x,
+                        weightsAt(wi, &workspace),
+                        weightsAt(ri, &workspace),
+                        b,
+                        h_prev,
+                        c_prev,
+                    );
+                    for (0..node.rows * node.cols) |j| out[j] = res[j];
                 },
                 .gru => {
                     const x = node_input(g.nodes[0..], node, &workspace);
                     const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
                     const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
                     const w_n = g.nodes[node.inputs[1]];
-                    const r_n = g.nodes[node.inputs[2]];
                     const x_n = g.nodes[node.inputs[0]];
                     const H = comptime w_n.rows / 3;
                     const I = comptime x_n.rows * x_n.cols;
@@ -838,24 +869,26 @@ pub fn Vm(comptime Ctx: type) type {
                         if (w_n.cols != I) @compileError("gru: W (3H, I) input width must match the activation width");
                         if (node.rows * node.cols != H) @compileError("gru: output slot must be H");
                     }
-                    if (w_n.op == .cst_f32) {
-                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                        const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                        const res = la.gru_cell(H, I, lbr, la.F32, x, w32, r32, b, h_prev);
-                        for (0..node.rows * node.cols) |j| out[j] = res[j];
-                    } else {
-                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const res = la.gru_cell(H, I, lbr, la.F64, x, w, r, b, h_prev);
-                        for (0..node.rows * node.cols) |j| out[j] = res[j];
-                    }
+                    const wi = comptime node.inputs[1];
+                    const ri = comptime node.inputs[2];
+                    const res = la.gru_cell(
+                        H,
+                        I,
+                        lbr,
+                        codecAt(wi),
+                        x,
+                        weightsAt(wi, &workspace),
+                        weightsAt(ri, &workspace),
+                        b,
+                        h_prev,
+                    );
+                    for (0..node.rows * node.cols) |j| out[j] = res[j];
                 },
                 .rnn => {
                     const x = node_input(g.nodes[0..], node, &workspace);
                     const b = node_input_at(g.nodes[0..], node.inputs[3], &workspace);
                     const h_prev = node_input_at(g.nodes[0..], node.inputs[4], &workspace);
                     const w_n = g.nodes[node.inputs[1]];
-                    const r_n = g.nodes[node.inputs[2]];
                     const x_n = g.nodes[node.inputs[0]];
                     const H = comptime w_n.rows;
                     const I = comptime x_n.rows * x_n.cols;
@@ -863,17 +896,19 @@ pub fn Vm(comptime Ctx: type) type {
                         if (w_n.cols != I) @compileError("rnn: W (H, I) input width must match the activation width");
                         if (node.rows * node.cols != H) @compileError("rnn: output slot must be H");
                     }
-                    if (w_n.op == .cst_f32) {
-                        const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                        const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                        const res = la.rnn_cell(H, I, la.F32, x, w32, r32, b, h_prev);
-                        for (0..node.rows * node.cols) |j| out[j] = res[j];
-                    } else {
-                        const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const res = la.rnn_cell(H, I, la.F64, x, w, r, b, h_prev);
-                        for (0..node.rows * node.cols) |j| out[j] = res[j];
-                    }
+                    const wi = comptime node.inputs[1];
+                    const ri = comptime node.inputs[2];
+                    const res = la.rnn_cell(
+                        H,
+                        I,
+                        codecAt(wi),
+                        x,
+                        weightsAt(wi, &workspace),
+                        weightsAt(ri, &workspace),
+                        b,
+                        h_prev,
+                    );
+                    for (0..node.rows * node.cols) |j| out[j] = res[j];
                 },
                 // .attn — one fused bidirectional (encoder) multi-head attention
                 // block over a fixed token axis. Geometry, the operand gates and
@@ -1078,6 +1113,42 @@ pub fn Vm(comptime Ctx: type) type {
         ///
         /// Returns:
         ///     A fixed-length slice of `buf` covering node `idx`'s `rows*cols` f64s.
+        /// The weight codec a node's bytes were baked with, as a comptime type.
+        ///
+        /// This is where a *data* table selects a *type*. `wi` is always a comptime
+        /// node index at the call sites — it comes from `node.inputs[n]` inside
+        /// `execNode`, where `node` is a comptime capture — so the tag is a comptime
+        /// value and `Quant` is instantiated for exactly the encodings this graph
+        /// carries. Everything else never exists, which is the point: a graph with
+        /// f32 weights compiles one gemm, not five. The int8 prong carries its scale
+        /// in the type, read from the baked `scale_of` table.
+        fn codecAt(comptime wi: usize) type {
+            return switch (comptime g.qtag[wi]) {
+                .f64 => la.F64,
+                .f32 => la.F32,
+                .f16 => la.F16,
+                .bf16 => la.BF16,
+                .q8 => la.Q8(comptime g.scale_of[wi]),
+            };
+        }
+
+        /// The typed weight slice for a node, read from the blob its encoding chose.
+        ///
+        /// The `f64` case goes through `node_input_at` instead of reading
+        /// `const_blob` directly, because it must also serve a *runtime* weight — any
+        /// node the lowering could not bake — which lives in the workspace. Every
+        /// other case is a constant by construction: `_weight_tags` only tags
+        /// constants, and only when every consumer is one of the five arms below.
+        fn weightsAt(comptime wi: usize, buf: *[g.buf_len]f64) []align(1) const la.WElem(codecAt(wi)) {
+            const n = g.nodes[wi];
+            const len = n.rows * n.cols;
+            if (comptime g.qtag[wi] == .f64) return node_input_at(g.nodes[0..], wi, buf);
+            if (comptime g.qtag[wi] == .f32) return g.const_blob_f32[n.aux..][0..len];
+            if (comptime g.qtag[wi] == .f16) return g.const_blob_f16[n.aux..][0..len];
+            if (comptime g.qtag[wi] == .bf16) return g.const_blob_bf16[n.aux..][0..len];
+            return g.const_blob_q8[n.aux..][0..len];
+        }
+
         fn node_input_at(nodes: []const g.Node, idx: usize, buf: *[g.buf_len]f64) []align(1) const f64 {
             const n = nodes[idx];
             // .cst nodes live in the baked const_blob and are never copied into the
@@ -1085,6 +1156,11 @@ pub fn Vm(comptime Ctx: type) type {
             // the additive fast path for policy weights; all other nodes keep the
             // workspace-slot contract unchanged.
             if (n.op == .cst) return g.const_blob[n.aux..][0 .. n.rows * n.cols];
+            // A narrow constant has no honest f64 result here, so it is refused
+            // rather than read: the arms that can consume one slice its own blob
+            // through `weightsAt`, and falling through would hand back a stale
+            // workspace slot full of plausible garbage instead of an error.
+            if (n.op == .cst_f32 or n.op == .cst_f16 or n.op == .cst_bf16 or n.op == .cst_q8) unreachable;
             return buf.*[g.offsets[idx]..][0 .. n.rows * n.cols];
         }
     };

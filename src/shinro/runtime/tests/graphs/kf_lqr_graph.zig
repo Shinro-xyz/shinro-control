@@ -5,6 +5,9 @@ const std = @import("std");
 pub const Op = enum {
     cst,
     cst_f32,
+    cst_f16,
+    cst_bf16,
+    cst_q8,
     abs,
     add,
     any,
@@ -115,10 +118,16 @@ pub const nodes = [_]Node{
     .{ .op = .out, .inputs = &.{30}, .rows = 3, .cols = 3, .aux = 2, .vec = false },
     .{ .op = .out, .inputs = &.{34}, .rows = 3, .cols = 1, .aux = 3, .vec = true },
 };
+pub const QTag = enum { f64, f32, f16, bf16, q8 };
+pub const qtag = [_]QTag{.f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64,};
+pub const scale_of = [_]f64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,};
 
 const _consts: [432]u8 align(@alignOf(f64)) = @embedFile("kf_lqr_consts.bin").*;
 pub const const_blob: []const f64 = std.mem.bytesAsSlice(f64, &_consts);
 pub const const_blob_f32 = [_]f32{};
+pub const const_blob_f16 = [_]f16{};
+pub const const_blob_bf16 = [_]u16{};
+pub const const_blob_q8 = [_]i8{};
 pub const gemm_alpha = [_]f64{};
 pub const gemm_beta = [_]f64{};
 pub const conv_kernel_h = [_]f64{};
