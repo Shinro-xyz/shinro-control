@@ -176,7 +176,7 @@ def lower_zig(
     # loss). The resulting tag rides in the emitted `qtag` table, so the VM picks
     # the codec at comptime and one graph instantiates one kernel per encoding.
     # See _weight_tags for the eligibility and coherence rules.
-    tags, scales = _weight_tags(g, consumers, weight_encoding)
+    tags, scales, zeros = _weight_tags(g, consumers, weight_encoding)
 
     # --- output port packing: separate zero-indexed offsets per buffer ---
     # `outputs` and `state_out` are separate C-ABI buffers, so each needs its
@@ -205,7 +205,7 @@ def lower_zig(
     tables: dict[str, list[float]] = {name: [] for name in vm_schema.table_names()}
     encodings: list[tuple[str, int]] = [
         _encode_node(
-            g, i, node, tags, scales, input_offsets, cg, tables,
+            g, i, node, tags, scales, zeros, input_offsets, cg, tables,
             const_blob, const_blob_f32, const_blob_f16, const_blob_bf16, const_blob_q8,
         )
         for i, node in enumerate(g.nodes)
@@ -253,7 +253,7 @@ def lower_zig(
     # that is not a narrow constant, including all non-const nodes, so the tables
     # are always exactly `nodes.len` long and `qtag[wi]` can never be an
     # out-of-bounds read in the VM.
-    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8x8 };")
+    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };")
     lines.append("")
     lines.append(
         "pub const qtag = [_]QTag{"
@@ -263,6 +263,13 @@ def lower_zig(
     lines.append(
         "pub const scale_of = [_]f64{"
         + _zig_floats([scales.get(i, 1.0) for i in range(len(g.nodes))])
+        + "};"
+    )
+    # Affine int8 needs the code that means 0.0 as well as the step; symmetric
+    # encodings carry 0.0 and never read it (`finish` branches on `affine`).
+    lines.append(
+        "pub const zero_of = [_]f64{"
+        + _zig_floats([zeros.get(i, 0.0) for i in range(len(g.nodes))])
         + "};"
     )
     lines.append("")
@@ -389,6 +396,7 @@ def _encode_node(
     node: Node,
     tags: dict[int, str],
     scales: dict[int, float],
+    zeros: dict[int, float],
     input_offsets: dict[str, int],
     cg: ComposedGraph,
     tables: dict[str, list[float]],
@@ -446,13 +454,15 @@ def _encode_node(
             off = len(const_blob_bf16)
             const_blob_bf16.extend(int(x) for x in _quantize_bf16(vals))
             return "cst_bf16", off
-        if tag in ("q8", "q8x8"):
+        if tag in ("q8", "q8a", "q8x8"):
             # `q8x8` is the same *storage* as `q8` — same blob, same codes, same
             # scale — and differs only in what the kernel does with it (an int8
             # activation and an i32 interior). The op therefore stays `cst_q8`;
             # the distinction lives in `qtag`, which is what `codecAt` reads.
             off = len(const_blob_q8)
-            const_blob_q8.extend(int(x) for x in _quantize_int8(vals, scales[i]))
+            codes = (_quantize_int8_affine(vals, scales[i], zeros[i]) if tag == "q8a"
+                     else _quantize_int8(vals, scales[i]))
+            const_blob_q8.extend(int(x) for x in codes)
             return "cst_q8", off
         off = len(const_blob)
         const_blob.extend(vals.tolist())
@@ -790,7 +800,7 @@ def _remove_stale(directory: str, name: str) -> None:
 #
 # The tag names match the emitted ``QTag`` enum members.
 
-_WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8x8")
+_WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
 
 # f16 is IEEE binary16: max finite 65504, and the smallest normal is 6.1e-5.
 # Anything outside the finite range is refused rather than allowed to become inf,
@@ -904,14 +914,55 @@ def _quantize_int8(vals: np.ndarray, scale: float) -> np.ndarray:
     return np.clip(np.rint(vals / scale), -127, 127).astype(np.int8)
 
 
+def _int8_affine(vals: np.ndarray) -> tuple[float, float]:
+    """Affine (asymmetric) int8: the step and the code that means 0.0.
+
+    Symmetric int8 spends its range on ``[-max|w|, max|w|]``, so a tensor that is
+    not centred on zero — a ReLU output projection, a bias-heavy head — pays for a
+    half it never uses. Affine uses all 256 codes instead.
+
+    The range is widened to contain zero (``[min(lo,0), max(hi,0)]``), which is what
+    guarantees a representable zero point for an all-positive tensor. The offset is
+    then computed in unsigned code space and reported shifted by -128, because the
+    stored element is ``i8``:
+
+        scale = span / 255
+        zero_u8 = round(-lo / scale)          # 0..255, the code for 0.0
+        q_u8 = clamp(rint(w / scale + zero_u8), 0, 255)
+
+    Storing ``q = q_u8 - 128`` and ``zero = zero_u8 - 128`` leaves the kernel's
+    ``w = scale * (q - zero)`` unchanged — the two -128s cancel — and keeps ``zero``
+    inside ``i8``'s range for every tensor, which ``Quant`` checks at comptime.
+    """
+    if not vals.size:
+        return 1.0, -128.0
+    lo, hi = float(vals.min()), float(vals.max())
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        raise ValueError("affine int8 weight: non-finite value in the tensor")
+    lo, hi = min(lo, 0.0), max(hi, 0.0)
+    span = hi - lo
+    scale = span / 255.0 if span > 0.0 else 1.0
+    return scale, float(np.rint(-lo / scale)) - 128.0
+
+
+def _quantize_int8_affine(vals: np.ndarray, scale: float, zero: float) -> np.ndarray:
+    """Affine int8 codes: ``q = clamp(rint(x / scale + zero), -128, 127)``.
+
+    ``zero`` is already in signed code space, so ``x / scale + zero`` is the code
+    directly. The full ``[-128, 127]`` span is available because the offset, not
+    symmetry, places the range.
+    """
+    return np.clip(np.rint(vals / scale + zero), -128, 127).astype(np.int8)
+
+
 def _weight_tags(
     g: Graph,
     consumers: dict[int, list[tuple[int, int]]],
     encoding: str,
-) -> tuple[dict[int, str], dict[int, float]]:
-    """Decide the storage encoding of every const node, and the int8 scale.
+) -> tuple[dict[int, str], dict[int, float], dict[int, float]]:
+    """Decide the storage encoding of every const node, plus the int8 step and zero.
 
-    Returns ``(tags, scales)``: ``tags[i]`` is one of ``_WEIGHT_ENCODINGS[1:]`` for
+    Returns ``(tags, scales, zeros)``: ``tags[i]`` is one of ``_WEIGHT_ENCODINGS[1:]`` for
     a const node that gets a narrower blob (absent ⇒ f64), and ``scales[i]`` is the
     per-tensor dequantization scale (only int8 uses one).
 
@@ -927,10 +978,11 @@ def _weight_tags(
             f"unknown weight encoding {encoding!r} — expected one of {', '.join(_WEIGHT_ENCODINGS)}"
         )
     if encoding == "f64":
-        return {}, {}
+        return {}, {}, {}
 
     tags: dict[int, str] = {}
     scales: dict[int, float] = {}
+    zeros: dict[int, float] = {}
     for i, n in enumerate(g.nodes):
         if n.op != "const":
             continue
@@ -941,6 +993,11 @@ def _weight_tags(
         if not eligible:
             continue
         tags[i] = encoding
-        if encoding in ("q8", "q8x8"):
-            scales[i] = _int8_scale(np.asarray(n.attrs["value"], dtype=np.float64).ravel())
-    return tags, scales
+        vals = np.asarray(n.attrs["value"], dtype=np.float64).ravel()
+        if encoding == "q8a":
+            # Affine spends the full 256 codes on a tensor that is not centred on
+            # zero; symmetric int8 would pay for a range half of it never uses.
+            scales[i], zeros[i] = _int8_affine(vals)
+        elif encoding in ("q8", "q8x8"):
+            scales[i] = _int8_scale(vals)
+    return tags, scales, zeros

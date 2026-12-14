@@ -329,10 +329,10 @@ pub fn Vm(comptime Ctx: type) type {
         /// below compares blob classes: reading the wrong *blob* is the hazard (a
         /// plausible-garbage result), while choosing an interior is not.
         fn blobOf(t: g.QTag) g.QTag {
-            // `q8` and `q8x8` are two readings of ONE stored blob (i8 codes + a
-            // scale), so the `cst_q8` op covers both and the invariant compares
-            // classes.
-            return if (t == .q8x8) .q8 else t;
+            // `q8`, `q8a` and `q8x8` are three readings of ONE stored blob (i8
+            // codes + a scale, plus a zero point for affine), so the
+            // `cst_q8` op covers all three and the invariant compares classes.
+            return if (t == .q8x8 or t == .q8a) .q8 else t;
         }
 
         fn tagOfOp(op: g.Op) g.QTag {
@@ -1144,6 +1144,7 @@ pub fn Vm(comptime Ctx: type) type {
                 .q8 => la.Q8(comptime g.scale_of[wi]),
                 // int8 activations too: the contraction interior runs in integers
                 // and requantizes once. Same blob and scale as `.q8`.
+                .q8a => la.Q8A(comptime g.scale_of[wi], comptime g.zero_of[wi]),
                 .q8x8 => la.Q8x8(comptime g.scale_of[wi]),
             };
         }
