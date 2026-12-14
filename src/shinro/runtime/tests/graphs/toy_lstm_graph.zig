@@ -5,6 +5,9 @@ const std = @import("std");
 pub const Op = enum {
     cst,
     cst_f32,
+    cst_f16,
+    cst_bf16,
+    cst_q8,
     abs,
     add,
     any,
@@ -93,11 +96,17 @@ pub const nodes = [_]Node{
     .{ .op = .mul, .inputs = &.{ 13, 14 }, .rows = 2, .cols = 1, .aux = 0, .vec = true },
     .{ .op = .out, .inputs = &.{15}, .rows = 2, .cols = 1, .aux = 0, .vec = true },
 };
+pub const QTag = enum { f64, f32, f16, bf16, q8 };
+pub const qtag = [_]QTag{.f64, .f64, .f64, .f32, .f32, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64,};
+pub const scale_of = [_]f64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,};
 
 const _consts: [328]u8 align(@alignOf(f64)) = @embedFile("toy_lstm_consts.bin").*;
 pub const const_blob: []const f64 = std.mem.bytesAsSlice(f64, &_consts);
 const _weights: [448]u8 align(@alignOf(f32)) = @embedFile("toy_lstm_weights.bin").*;
 pub const const_blob_f32: []const f32 = std.mem.bytesAsSlice(f32, &_weights);
+pub const const_blob_f16 = [_]f16{};
+pub const const_blob_bf16 = [_]u16{};
+pub const const_blob_q8 = [_]i8{};
 pub const gemm_alpha = [_]f64{};
 pub const gemm_beta = [_]f64{};
 pub const conv_kernel_h = [_]f64{};

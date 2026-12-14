@@ -22,10 +22,20 @@
 //   o  = clip(z, -10, 5)  → the named output port (output 0)
 //   r' = tanh(r)        → the recurrent state output port
 // so with x = [1,2] the output is [3,5] and the state is tanh([0.5,-0.5]).
+//
+// It also carries one **quantized** weight, so the int8 path runs under plain
+// `zig build test` with no Python and no `.so`: a `.cst_q8` (1,2) weight
+// q = [64, -127] with scale 0.5 — i.e. w = [32, -63.5] — feeding a gemm over the
+// same x, alpha=1, beta=0, transB. That is 1*32 + 2*(-63.5) = -95 exactly, so a
+// wrong scale, a wrong zero point or a mis-sliced blob all fail the assertion
+// rather than shifting it.
 
 pub const Op = enum {
     cst,
     cst_f32,
+    cst_f16,
+    cst_bf16,
+    cst_q8,
     inp,
     out,
     matmul,
@@ -87,9 +97,9 @@ pub const Node = struct {
     vec: bool,
 };
 
-pub const buf_len = 16;
+pub const buf_len = 18;
 pub const has_solve_qp = false;
-pub const n_outputs = 1;
+pub const n_outputs = 2;
 
 // One entry per node. Const nodes own no workspace slot, so their offset is
 // unused (0); every other node gets a distinct two-f64 slot.
@@ -103,7 +113,10 @@ pub const offsets = [_]usize{
     8, // 6 clip
     10, // 7 out  -> named output
     12, // 8 tanh
-    14, // 9 out  -> state output
+    0,  // 9 out  -> state output (reads 8, owns no slot of its own)
+    0,  // 10 cst_q8 weight (no slot)
+    16, // 11 gemm (int8 weight)
+    17, // 12 out -> named output 1
 };
 
 pub const nodes = [_]Node{
@@ -116,17 +129,33 @@ pub const nodes = [_]Node{
     .{ .op = .clip, .inputs = &.{5}, .rows = 2, .cols = 1, .aux = 0, .vec = false },
     .{ .op = .out, .inputs = &.{6}, .rows = 2, .cols = 1, .aux = 0, .vec = false },
     .{ .op = .tanh, .inputs = &.{1}, .rows = 2, .cols = 1, .aux = 0, .vec = false },
-    .{ .op = .out, .inputs = &.{8}, .rows = 2, .cols = 1, .aux = 1, .vec = false },
+    .{ .op = .out, .inputs = &.{8}, .rows = 2, .cols = 1, .aux = 2, .vec = false },
+    .{ .op = .cst_q8, .inputs = &.{}, .rows = 1, .cols = 2, .aux = 0, .vec = false },
+    .{ .op = .gemm, .inputs = &.{ 0, 10, 4 }, .rows = 1, .cols = 1, .aux = 1, .vec = true },
+    .{ .op = .out, .inputs = &.{11}, .rows = 1, .cols = 1, .aux = 1, .vec = false },
 };
 
 // A (2x2, offset 0) then b (2x1, offset 4): A = [[2,0],[0,3]], b = [1,2].
 pub const const_blob = [_]f64{ 2, 0, 0, 3, 1, 2 };
 pub const const_blob_f32 = [_]f32{};
+pub const const_blob_f16 = [_]f16{};
+pub const const_blob_bf16 = [_]u16{};
+pub const const_blob_q8 = [_]i8{ 64, -127 };
+
+// Weight storage encoding, one dense entry per node (mirrors graph_data.zig). Every
+// node of this fixture is f64; scale_of is only read for a .q8 tag.
+pub const QTag = enum { f64, f32, f16, bf16, q8 };
+pub const qtag = [_]QTag{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .q8, .f64, .f64 };
+pub const scale_of = [_]f64{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0.5, 1, 1 };
 
 // clip's bounds are indexed per element by node.aux: clamp each element of
 // z = [3,8] into [-10, 5], so only the second element moves (8 -> 5).
 pub const clip_lo = [_]f64{ -10, -10 };
 pub const clip_hi = [_]f64{ 5, 5 };
 
-pub const output_offsets = [_]usize{0};
+// gemm's alpha/beta ride in per-node tables; aux packs (table_index << 1) | transB.
+pub const gemm_alpha = [_]f64{ 1, 1 };
+pub const gemm_beta = [_]f64{ 0, 1 };
+
+pub const output_offsets = [_]usize{ 0, 2 };
 pub const state_offsets = [_]usize{0};

@@ -2,15 +2,16 @@
 // A ComposedGraph serialized as a comptime data table.
 
 pub const Op = enum {
-    cst, cst_f32, abs, add, any, argmax,
-    attn, cholesky, clip, concat, conv, copy,
-    cos, div, elu, exp, gather, gelu,
-    gemm, gru, inp, inv, layernorm, leaky_relu,
-    log, lstm, lt, matmul, min, mod,
-    mul, ne, neg, one_hot, out, pool,
-    pow, relu, reshape, rnn, sigmoid, sign,
-    sin, slice, softmax, solve_qp, sqrt, stack,
-    sub, tanh, transpose, where_op,
+    cst, cst_f32, cst_f16, cst_bf16, cst_q8, abs,
+    add, any, argmax, attn, cholesky, clip,
+    concat, conv, copy, cos, div, elu,
+    exp, gather, gelu, gemm, gru, inp,
+    inv, layernorm, leaky_relu, log, lstm, lt,
+    matmul, min, mod, mul, ne, neg,
+    one_hot, out, pool, pow, relu, reshape,
+    rnn, sigmoid, sign, sin, slice, softmax,
+    solve_qp, sqrt, stack, sub, tanh, transpose,
+    where_op,
 };
 
 pub const Node = struct {
@@ -72,10 +73,19 @@ pub const nodes = [_]Node{
     .{ .op = .out, .inputs = &.{34}, .rows = 3, .cols = 1, .aux = 3, .vec = true },
 };
 
+pub const QTag = enum { f64, f32, f16, bf16, q8 };
+
+pub const qtag = [_]QTag{.f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64,};
+pub const scale_of = [_]f64{0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p+0};
+
 const _consts_bytes = @embedFile("graph_data_consts.bin");
 const _consts: *align(1) const [54]f64 = @ptrCast(_consts_bytes);
 pub const const_blob: []align(1) const f64 = _consts;
 pub const const_blob_f32 = [_]f32{};
+pub const const_blob_f16 = [_]f16{};
+pub const const_blob_bf16 = [_]u16{};
+pub const const_blob_q8 = [_]i8{};
+
 pub const gemm_alpha = [_]f64{};
 pub const gemm_beta = [_]f64{};
 pub const conv_kernel_h = [_]f64{};
