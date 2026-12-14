@@ -445,7 +445,7 @@ pub fn Vm(comptime Ctx: type) type {
                         la.vecmatInto(out, left.rows, node.rows, a, b);
                     } else if (right.vec) {
                         // matvec: (m, k) @ (k,) -> (m,)
-                        la.matvecInto(out, node.rows, right.rows, f64, a, b);
+                        la.matvecInto(out, node.rows, right.rows, la.F64, a, b);
                     } else {
                         // matmul: (m, k) @ (k, n) -> (m, n); also covers (m,1)@(1,n) (k=1)
                         la.matmulInto(out, node.rows, left.cols, node.cols, a, b);
@@ -731,10 +731,10 @@ pub fn Vm(comptime Ctx: type) type {
                     // the result is unchanged while the weight bytes are halved.
                     if (b_n.op == .cst_f32) {
                         const b32 = g.const_blob_f32[b_n.aux..][0 .. b_n.rows * b_n.cols];
-                        la.gemmInto(out, m, k, n, alpha, beta, rb, f32, a, b32, c, clen);
+                        la.gemmInto(out, m, k, n, alpha, beta, rb, la.F32, a, b32, c, clen);
                     } else {
                         const b = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        la.gemmInto(out, m, k, n, alpha, beta, rb, f64, a, b, c, clen);
+                        la.gemmInto(out, m, k, n, alpha, beta, rb, la.F64, a, b, c, clen);
                     }
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
@@ -767,10 +767,10 @@ pub fn Vm(comptime Ctx: type) type {
                     // blob is sliced here exactly as in the .gemm arm.
                     if (w_n.op == .cst_f32) {
                         const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
-                        C.forwardInto(f32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
+                        C.forwardInto(la.F32, x, w32, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
                     } else {
                         const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
-                        C.forwardInto(f64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
+                        C.forwardInto(la.F64, x, w, b, b_n.rows * b_n.cols, conv_scratch[0..C.cols_len], out);
                     }
                 },
                 // .pool — max/average pooling: one window reduction per output
@@ -814,12 +814,12 @@ pub fn Vm(comptime Ctx: type) type {
                     if (w_n.op == .cst_f32) {
                         const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
                         const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                        const res = la.lstm_cell(H, I, f32, x, w32, r32, b, h_prev, c_prev);
+                        const res = la.lstm_cell(H, I, la.F32, x, w32, r32, b, h_prev, c_prev);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     } else {
                         const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
                         const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const res = la.lstm_cell(H, I, f64, x, w, r, b, h_prev, c_prev);
+                        const res = la.lstm_cell(H, I, la.F64, x, w, r, b, h_prev, c_prev);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     }
                 },
@@ -841,12 +841,12 @@ pub fn Vm(comptime Ctx: type) type {
                     if (w_n.op == .cst_f32) {
                         const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
                         const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                        const res = la.gru_cell(H, I, lbr, f32, x, w32, r32, b, h_prev);
+                        const res = la.gru_cell(H, I, lbr, la.F32, x, w32, r32, b, h_prev);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     } else {
                         const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
                         const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const res = la.gru_cell(H, I, lbr, f64, x, w, r, b, h_prev);
+                        const res = la.gru_cell(H, I, lbr, la.F64, x, w, r, b, h_prev);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     }
                 },
@@ -866,12 +866,12 @@ pub fn Vm(comptime Ctx: type) type {
                     if (w_n.op == .cst_f32) {
                         const w32 = g.const_blob_f32[w_n.aux..][0 .. w_n.rows * w_n.cols];
                         const r32 = g.const_blob_f32[r_n.aux..][0 .. r_n.rows * r_n.cols];
-                        const res = la.rnn_cell(H, I, f32, x, w32, r32, b, h_prev);
+                        const res = la.rnn_cell(H, I, la.F32, x, w32, r32, b, h_prev);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     } else {
                         const w = node_input_at(g.nodes[0..], node.inputs[1], &workspace);
                         const r = node_input_at(g.nodes[0..], node.inputs[2], &workspace);
-                        const res = la.rnn_cell(H, I, f64, x, w, r, b, h_prev);
+                        const res = la.rnn_cell(H, I, la.F64, x, w, r, b, h_prev);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     }
                 },
