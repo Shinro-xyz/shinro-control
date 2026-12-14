@@ -94,6 +94,15 @@ pub const AccT = enum { f64, f32 };
 pub const QSpec = struct {
     elem: Elem = .f64,
     acc: AccT = .f64,
+    /// Activation (contraction input) encoding. `.f64` is the ordinary path —
+    /// the activation stays f64 and only the *weight* is narrow, which buys
+    /// bytes and nothing else. `.i8` runs the whole contraction interior in
+    /// integers: the activation row is quantized to i8 against a runtime
+    /// per-row scale, the two integer operands multiply into an `i32`
+    /// accumulator (exact — `127²·k` only overflows past `k ≈ 133 000`), and
+    /// [`Quant.finishInt`] requantizes once into the f64 boundary. This is the
+    /// only encoding that buys *compute*; see `docs/runtime-quant-codec.md`.
+    act: Elem = .f64,
     /// `true` when the encoding needs `dequant = q * scale` (int8 always).
     scaled: bool = false,
     /// The per-tensor scale, applied once to each contraction result.
@@ -143,6 +152,16 @@ pub fn Quant(comptime q: QSpec) type {
             if (q.zero < lo or q.zero > hi)
                 @compileError("quant: .zero is outside the storage element's range");
         }
+        if (q.act != .f64 and q.act != .i8)
+            @compileError("quant: activations are f64 or i8 — a narrow *float* " ++
+                "activation would need a narrow workspace, which the VM does not have");
+        if (q.act == .i8) {
+            if (q.elem != .i8)
+                @compileError("quant: an int8 activation needs int8 weights");
+            if (q.affine)
+                @compileError("quant: affine int8 activations (an activation zero " ++
+                    "point) are not implemented — leave .act = .f64 on an affine codec");
+        }
     }
     return struct {
         /// Storage element — what the blob is typed as.
@@ -153,6 +172,10 @@ pub fn Quant(comptime q: QSpec) type {
         pub const scale = q.scale;
         pub const affine = q.affine;
         pub const zero = q.zero;
+        /// `.i8`: the contraction interior runs in integers (see `QSpec.act`).
+        /// A comptime flag, so every `if (comptime K.int8)` prunes the untaken
+        /// side and an f64 codec's kernel compiles to exactly what it was.
+        pub const int8 = q.act == .i8;
 
         /// Element → accumulator. Exact for every encoding this file supports:
         /// f16 and bf16 widen losslessly and the integer codes are exact well
@@ -199,6 +222,16 @@ pub fn Quant(comptime q: QSpec) type {
             if (q.affine) return q.scale * (s - q.zero * a_sum);
             return s * q.scale;
         }
+
+        /// Requantize an integer contraction result into the f64 boundary.
+        ///
+        /// `sum a·w = sum (qa·a_scale)(q·scale) = (a_scale·scale)·sum qa·q`, so
+        /// one multiply per *output element* finishes a whole contraction and
+        /// the interior never touches a float. `a_scale` is runtime because it
+        /// comes from the activation, which changes every tick.
+        pub inline fn finishInt(acc: i32, a_scale: f64) f64 {
+            return @as(f64, @floatFromInt(acc)) * (q.scale * a_scale);
+        }
     };
 }
 
@@ -240,6 +273,12 @@ pub fn Q8(comptime scale: f64) type {
 /// `zero` is the code for 0.0; the contraction subtracts `zero * sum(a)`.
 pub fn Q8A(comptime scale: f64, comptime zero: f64) type {
     return Quant(.{ .elem = .i8, .scaled = true, .affine = true, .scale = scale, .zero = zero });
+}
+/// int8 weights **and** int8 activations: the contraction interior runs in
+/// integers and requantizes once. This is the codec that buys compute; `Q8`
+/// (weights only) buys bytes.
+pub fn Q8x8(comptime scale: f64) type {
+    return Quant(.{ .elem = .i8, .scaled = true, .scale = scale, .act = .i8 });
 }
 
 /// Affine uint8: `w = scale * (q - zero)`, `q ∈ [0, 255]`. The asymmetric form
@@ -386,6 +425,16 @@ pub fn matvec(comptime m: usize, comptime k: usize, comptime C: type, a: []align
 
 /// [`matvec`] writing into caller-owned `dst`; see [`matmulInto`] for why.
 pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const f64) void {
+    const K = codecOf(C);
+    if (comptime K.int8) {
+        // Quantize the activation ONCE for the whole matrix. Going through `dot`
+        // per row would re-quantize `v` m times, which for a recurrent cell is
+        // `3H` times — it doubles the work and eats the entire speedup.
+        var qv: [k]i8 = undefined;
+        const v_scale = quantizeInto(&qv, v);
+        for (0..m) |i| dst[i] = K.finishInt(dotInt(k, &qv, a[i * k ..][0..k]), v_scale);
+        return;
+    }
     for (0..m) |i| dst[i] = dot(k, C, v, a[i * k ..][0..k]);
 }
 
@@ -681,6 +730,49 @@ fn sumVec(comptime len: usize, a: []align(1) const f64) f64 {
 /// The contraction itself: `Σ a·q`, undequantized. [`dot`] is the
 /// self-contained form; `gemmInto` calls this directly so it can hoist one
 /// activation sum across all `n` output columns of a row.
+/// One lane group for the integer interior. 16 bytes is a full NEON register
+/// and a full SSE register, so the same width is right on both targets the VM
+/// ships to; a wider group would be split by the backend anyway.
+const I8_VL = 16;
+
+/// Quantize an activation row to i8, returning the scale used.
+///
+/// Symmetric and dynamic: the row's peak magnitude maps to ±127, so no value
+/// can clip and no calibration data or config knob is needed. Symmetric also
+/// means `sum a·w` needs no activation-zero-point correction at finish time.
+/// A zero row gets scale 1.0; its codes are all zero, so the scale is moot.
+fn quantizeInto(dst: []i8, a: []align(1) const f64) f64 {
+    var peak: f64 = 0.0;
+    for (a) |v| peak = @max(peak, @abs(v));
+    const s: f64 = if (peak > 0.0 and std.math.isFinite(peak)) peak / 127.0 else 1.0;
+    const inv_scale = 1.0 / s;
+    for (a, 0..) |v, i| {
+        const t = v * inv_scale;
+        // Clamp before the float→int cast: `@intFromFloat` is UB outside the
+        // destination's range, and a NaN must not reach it either.
+        const c = if (!(t == t)) 0.0 else if (t > 127.0) 127.0 else if (t < -127.0) -127.0 else t;
+        dst[i] = @intFromFloat(@round(c));
+    }
+    return s;
+}
+
+/// Integer dot product: `sum a·w` in i32, with no float anywhere in the loop.
+///
+/// `i32` accumulation is exact, so unlike the f64 path this result does not
+/// depend on the reduction order at all.
+fn dotInt(comptime len: usize, qa: []const i8, b: []align(1) const i8) i32 {
+    var acc: @Vector(I8_VL, i32) = @splat(0);
+    var p: usize = 0;
+    while (p + I8_VL <= len) : (p += I8_VL) {
+        const av: @Vector(I8_VL, i32) = @intCast(@as(@Vector(I8_VL, i8), qa[p..][0..I8_VL].*));
+        const bv: @Vector(I8_VL, i32) = @intCast(@as(@Vector(I8_VL, i8), b[p..][0..I8_VL].*));
+        acc += av * bv;
+    }
+    var s: i32 = @reduce(.Add, acc);
+    while (p < len) : (p += 1) s += @as(i32, qa[p]) * @as(i32, b[p]);
+    return s;
+}
+
 fn dotCore(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
     const K = codecOf(C);
     comptime assertF64Boundary(K);
@@ -714,6 +806,11 @@ fn dotCore(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []
 /// additionally subtracts `zero * Σ a`, which is why this form also sums `a`.
 pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
     const K = codecOf(C);
+    if (comptime K.int8) {
+        var qa: [len]i8 = undefined;
+        const a_scale = quantizeInto(&qa, a);
+        return K.finishInt(dotInt(len, &qa, b), a_scale);
+    }
     const a_sum: f64 = if (K.affine) sumVec(len, a) else 0.0;
     return K.finish(dotCore(len, C, a, b), a_sum);
 }
@@ -762,7 +859,22 @@ pub fn gemmInto (
  ) void {
      const K = codecOf(C);
      comptime assertF64Boundary(K);
-     for (0..m) |i| {
+     if (comptime K.int8) {
+         comptime {
+             if (!transB)
+                 @compileError("quant: the int8 interior needs contiguous weight rows " ++
+                     "(transB=true); a strided weight row would force a gather per element");
+         }
+         for (0..m) |i| {
+             var qa: [k]i8 = undefined;
+             const a_scale = quantizeInto(&qa, a[i * k ..][0..k]);
+             for (0..n) |j| {
+                 const s = K.finishInt(dotInt(k, &qa, b[j * k ..][0..k]), a_scale);
+                 const cj = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
+                 dst[i * n + j] = alpha * s + beta * cj;
+             }
+         }
+     } else for (0..m) |i| {
          const a_row = a[i * k ..][0..k];
          // The affine correction is `zero * Σa` and `Σa` does not depend on the
          // output column, so it is computed once per row instead of once per

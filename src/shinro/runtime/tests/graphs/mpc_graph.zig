@@ -120,7 +120,7 @@ pub const nodes = [_]Node{
     .{ .op = .out, .inputs = &.{30}, .rows = 3, .cols = 3, .aux = 2, .vec = false },
     .{ .op = .out, .inputs = &.{36}, .rows = 3, .cols = 1, .aux = 3, .vec = true },
 };
-pub const QTag = enum { f64, f32, f16, bf16, q8 };
+pub const QTag = enum { f64, f32, f16, bf16, q8, q8x8 };
 pub const qtag = [_]QTag{.f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64,};
 pub const scale_of = [_]f64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,};
 

@@ -321,6 +321,20 @@ pub fn Vm(comptime Ctx: type) type {
     return struct {
         /// The encoding a const-class op *is*, so the `qtag` table can be checked
         /// against the node table it annotates.
+        /// The *blob* a tag names, as opposed to the interior it selects.
+        ///
+        /// `.q8` and `.q8x8` are the same storage — same codes, same blob, same
+        /// scale — and differ only in whether the kernel quantizes the activation
+        /// into an integer interior. So they are one blob class, and the invariant
+        /// below compares blob classes: reading the wrong *blob* is the hazard (a
+        /// plausible-garbage result), while choosing an interior is not.
+        fn blobOf(t: g.QTag) g.QTag {
+            // `q8` and `q8x8` are two readings of ONE stored blob (i8 codes + a
+            // scale), so the `cst_q8` op covers both and the invariant compares
+            // classes.
+            return if (t == .q8x8) .q8 else t;
+        }
+
         fn tagOfOp(op: g.Op) g.QTag {
             return switch (op) {
                 .cst => .f64,
@@ -342,7 +356,7 @@ pub fn Vm(comptime Ctx: type) type {
             if (g.qtag.len != g.nodes.len)
                 @compileError("graph_data: qtag must be dense — one entry per node");
             for (g.nodes, 0..) |n, i| {
-                if (tagOfOp(n.op) != g.qtag[i])
+                if (blobOf(tagOfOp(n.op)) != blobOf(g.qtag[i]))
                     @compileError(std.fmt.comptimePrint(
                         "graph_data: qtag[{d}] is .{s} but node {d} is .{s}",
                         .{ i, @tagName(g.qtag[i]), i, @tagName(n.op) },
@@ -1129,6 +1143,9 @@ pub fn Vm(comptime Ctx: type) type {
                 .f16 => la.F16,
                 .bf16 => la.BF16,
                 .q8 => la.Q8(comptime g.scale_of[wi]),
+                // int8 activations too: the contraction interior runs in integers
+                // and requantizes once. Same blob and scale as `.q8`.
+                .q8x8 => la.Q8x8(comptime g.scale_of[wi]),
             };
         }
 

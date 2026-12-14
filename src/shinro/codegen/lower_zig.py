@@ -253,7 +253,7 @@ def lower_zig(
     # that is not a narrow constant, including all non-const nodes, so the tables
     # are always exactly `nodes.len` long and `qtag[wi]` can never be an
     # out-of-bounds read in the VM.
-    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8 };")
+    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8x8 };")
     lines.append("")
     lines.append(
         "pub const qtag = [_]QTag{"
@@ -446,9 +446,11 @@ def _encode_node(
             off = len(const_blob_bf16)
             const_blob_bf16.extend(int(x) for x in _quantize_bf16(vals))
             return "cst_bf16", off
-        if tag == "q8":
-            # The int8 codes ship in their own blob, one per-tensor scale riding
-            # in `scale_of`; the VM reads both through the tag.
+        if tag in ("q8", "q8x8"):
+            # `q8x8` is the same *storage* as `q8` — same blob, same codes, same
+            # scale — and differs only in what the kernel does with it (an int8
+            # activation and an i32 interior). The op therefore stays `cst_q8`;
+            # the distinction lives in `qtag`, which is what `codecAt` reads.
             off = len(const_blob_q8)
             const_blob_q8.extend(int(x) for x in _quantize_int8(vals, scales[i]))
             return "cst_q8", off
@@ -788,7 +790,7 @@ def _remove_stale(directory: str, name: str) -> None:
 #
 # The tag names match the emitted ``QTag`` enum members.
 
-_WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8")
+_WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8x8")
 
 # f16 is IEEE binary16: max finite 65504, and the smallest normal is 6.1e-5.
 # Anything outside the finite range is refused rather than allowed to become inf,
@@ -936,7 +938,7 @@ def _weight_tags(
     for i, n in enumerate(g.nodes):
         if n.op != "const":
             continue
-        allow_cells = encoding != "q8"
+        allow_cells = encoding not in ("q8", "q8x8")
         if encoding == "f32":
             eligible = _is_f32_weight(i, n, consumers, g)
         else:
@@ -944,7 +946,7 @@ def _weight_tags(
         if not eligible:
             continue
         tags[i] = encoding
-        if encoding == "q8":
+        if encoding in ("q8", "q8x8"):
             scales[i] = _int8_scale(np.asarray(n.attrs["value"], dtype=np.float64).ravel())
 
     for n in g.nodes:
