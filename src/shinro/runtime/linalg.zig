@@ -82,8 +82,10 @@ const SIMD_MIN_K = @max(2 * SIMD_VL, 8);
 /// Storage element of a weight operand.
 pub const Elem = enum { f64, f32, f16, bf16, i8, u8 };
 
-/// Accumulator (compute) type. Pinned to f64 at the kernel boundary for now —
-/// see [`assertF64Boundary`].
+/// Accumulator (compute) type. The *boundary* is always f64 (host ports are
+/// double); the accumulator is the width the contraction sums in, and the result
+/// is cast once on the way out. It must be at least as wide as the activation
+/// domain — see the guards in [`Quant`].
 pub const AccT = enum { f64, f32 };
 
 /// One weight encoding. Every field is comptime; the *scale rides in the type*
@@ -135,8 +137,6 @@ pub fn Quant(comptime q: QSpec) type {
             @compileError("quant: .scale is ignored unless .scaled = true");
         if (q.elem == .f64 and q.scaled)
             @compileError("quant: f64 storage needs no scale");
-        if (q.elem == .f64 and q.acc == .f32)
-            @compileError("quant: f64 storage with f32 compute narrows for no bytes — store f32");
         if (isInt(q.elem) and !q.scaled)
             @compileError("quant: an integer weight needs a scale (.scaled = true)");
         if (q.affine and !isInt(q.elem))
@@ -152,9 +152,23 @@ pub fn Quant(comptime q: QSpec) type {
             if (q.zero < lo or q.zero > hi)
                 @compileError("quant: .zero is outside the storage element's range");
         }
-        if (q.act != .f64 and q.act != .i8)
-            @compileError("quant: activations are f64 or i8 — a narrow *float* " ++
-                "activation would need a narrow workspace, which the VM does not have");
+        // The activation may compute in any domain the storage offers; the
+        // accumulator is the width it sums in, and it is always at least one
+        // notch wider: f16/bf16 into f32, f32 into f32 or f64, f64 only into
+        // f64 (narrowing the *accumulator* below the operands loses digits in a
+        // way no storage format does). `u8` is a storage tag with no widening
+        // multiply, so it is not an activation domain.
+        if (q.act != .f64 and q.act != .f32 and q.act != .f16 and q.act != .bf16 and q.act != .i8)
+            @compileError("quant: .act must be f64, f32, f16, bf16 or i8");
+        if (q.act == .f64 and q.acc != .f64)
+            @compileError("quant: a f64 activation cannot accumulate in " ++ @tagName(q.acc) ++
+                " — narrow the activation too (.act = .f32) if that is the intent");
+        if (q.scaled and q.acc != .f64)
+            @compileError("quant: a scaled (integer) codec applies its scale in f64 — " ++
+                "leave .acc = .f64 on it");
+        if (q.scaled and q.act != .f64 and q.act != .i8)
+            @compileError("quant: a scaled (integer) codec computes on f64 or i8 activations, " ++
+                "not " ++ @tagName(q.act) ++ " — the scale immediate is f64");
         if (q.act == .i8) {
             if (q.elem != .i8)
                 @compileError("quant: an int8 activation needs int8 weights");
@@ -176,6 +190,16 @@ pub fn Quant(comptime q: QSpec) type {
         /// A comptime flag, so every `if (comptime K.int8)` prunes the untaken
         /// side and an f64 codec's kernel compiles to exactly what it was.
         pub const int8 = q.act == .i8;
+        /// The full spec, so a wrapper can rewrite one field (see [`Act`]).
+        pub const spec = q;
+        /// The domain the contraction multiplies in.
+        pub const act = q.act;
+        /// That domain's operand element (`u16` for bf16, which has no Zig type).
+        pub const ActT = elemType(q.act);
+        /// `true` when the contraction rounds its activation into a narrower
+        /// float domain and multiplies there. `.i8` has its own interior
+        /// (`int8`) and `.f64` is the ordinary path.
+        pub const narrow_act = q.act != .f64 and q.act != .i8;
 
         /// Element → accumulator. Exact for every encoding this file supports:
         /// f16 and bf16 widen losslessly and the integer codes are exact well
@@ -183,7 +207,7 @@ pub fn Quant(comptime q: QSpec) type {
         /// quantization.
         pub inline fn decode(b: W) A {
             return switch (q.elem) {
-                .f64 => b,
+                .f64 => narrowF64(A, b),
                 .f32, .f16 => @floatCast(b),
                 // Zig has no bf16: the top 16 bits of an f32, so the decode is a
                 // shift (round-to-nearest-even happened at encode time) and the
@@ -197,7 +221,7 @@ pub fn Quant(comptime q: QSpec) type {
         /// vector and scalar paths agree bit for bit.
         pub inline fn decodeVec(v: @Vector(SIMD_VL, W)) @Vector(SIMD_VL, A) {
             return switch (q.elem) {
-                .f64 => v,
+                .f64 => if (comptime A == f64) v else @floatCast(v),
                 .f32, .f16 => @floatCast(v),
                 // The shift needs a wider lane: u16 cannot be shifted by 16, so
                 // widen to u32, shift into the f32 exponent position, bitcast.
@@ -233,6 +257,33 @@ pub fn Quant(comptime q: QSpec) type {
             return @as(f64, @floatFromInt(acc)) * (q.scale * a_scale);
         }
     };
+}
+
+/// Re-instantiate a codec with a different activation/compute domain.
+///
+/// The compute domain is one choice per graph, so the emitter names it once and
+/// every codec in that graph is rewritten through here. `.f64` returns `C`
+/// *unchanged* rather than an equivalent codec, so a graph that does not ask for
+/// narrow compute compiles to exactly the kernel it always did.
+///
+/// The accumulator follows the "one notch wider" rule and is not separately
+/// settable through this helper; a hand-written [`Quant`] can still say
+/// `.act = .f32, .acc = .f64` when a consumer wants f32 products summed in f64.
+pub fn Act(comptime C: type, comptime a: Elem) type {
+    if (a == .f64) return C;
+    const k = codecOf(C);
+    return Quant(.{
+        .elem = k.spec.elem,
+        .acc = switch (a) {
+            .f32, .f16, .bf16 => .f32,
+            else => .f64,
+        },
+        .scaled = k.spec.scaled,
+        .scale = k.spec.scale,
+        .affine = k.spec.affine,
+        .zero = k.spec.zero,
+        .act = a,
+    });
 }
 
 fn elemType(comptime e: Elem) type {
@@ -347,12 +398,6 @@ fn codecR(comptime C: type) type {
 /// must stay f64 until that boundary is widened too. Flipping `acc` to `f32`
 /// without touching the boundary would silently halve the compute precision of
 /// a graph whose ports are still f64 — refuse instead.
-fn assertF64Boundary(comptime K: type) void {
-    if (K.A != f64)
-        @compileError("linalg: the kernel boundary is f64 (host ports are double) — " ++
-            "storage may be quantized, compute may not, yet (accumulator is " ++
-            @typeName(K.A) ++ ")");
-}
 
 /// One output row of a row-major product: `out[0..n] = a_row (k,) @ b (k,n)`.
 ///
@@ -465,6 +510,12 @@ pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime C: 
         var qv: [k]i8 = undefined;
         const v_scale = quantizeInto(&qv, v);
         for (0..m) |i| dst[i] = K.finishInt(dotInt(k, &qv, a[i * k ..][0..k]), v_scale);
+        return;
+    }
+    if (comptime K.narrow_act) {
+        var qv: [k]K.ActT = undefined;
+        castInto(K, &qv, v);
+        for (0..m) |i| dst[i] = @floatCast(dotNarrow(k, K, &qv, a[i * k ..][0..k]));
         return;
     }
     for (0..m) |i| dst[i] = dot(k, C, v, a[i * k ..][0..k]);
@@ -805,23 +856,100 @@ fn dotInt(comptime len: usize, qa: []const i8, b: []align(1) const i8) i32 {
     return s;
 }
 
-fn dotCore(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
-    const K = codecOf(C);
-    comptime assertF64Boundary(K);
+/// Narrow an f64 into `T`, or pass it through when `T` is already f64.
+inline fn narrowF64(comptime T: type, v: f64) T {
+    return if (comptime T == f64) v else @floatCast(v);
+}
+
+/// Widen one activation element from the compute domain into the accumulator.
+/// Exact for f16/bf16→f32 and for f32→f64; the only loss was the rounding that
+/// put it in the narrow domain in the first place.
+inline fn widenAct(comptime K: type, v: K.ActT) K.A {
+    return switch (K.act) {
+        .f32 => if (comptime K.A == f32) v else @floatCast(v),
+        .f16 => @floatCast(v),
+        .bf16 => @floatCast(@as(f32, @bitCast(@as(u32, v) << 16))),
+        else => @compileError("widenAct: an activation domain of f64 or i8 has its own path"),
+    };
+}
+
+/// [`widenAct`] over one SIMD lane group.
+inline fn widenActVec(comptime K: type, v: @Vector(SIMD_VL, K.ActT)) @Vector(SIMD_VL, K.A) {
+    return switch (K.act) {
+        .f32 => if (comptime K.A == f32) v else @floatCast(v),
+        .f16 => @floatCast(v),
+        .bf16 => @floatCast(@as(@Vector(SIMD_VL, f32),
+            @bitCast(@as(@Vector(SIMD_VL, u32), @intCast(v)) << @splat(16)))),
+        else => @compileError("widenActVec: an activation domain of f64 or i8 has its own path"),
+    };
+}
+
+/// Round an activation row into the codec's compute domain.
+///
+/// This is what makes a contraction *compute* narrow rather than only read
+/// narrow weights: the product is taken in `.act` and summed one notch wider.
+/// Rounding the activation as well as the weight is the caller's choice, made
+/// once per graph (`lower_zig(..., compute=...)`), because it trades accuracy
+/// for whatever the target's widening multiply gives back.
+///
+/// bf16 rounds here rather than at encode time (there is no bf16 activation
+/// blob): round-to-nearest-even on f32's low 16 mantissa bits, the same rule the
+/// emitter uses for bf16 weights.
+fn castInto(comptime K: type, dst: []K.ActT, a: []align(1) const f64) void {
+    switch (comptime K.act) {
+        .f32, .f16 => for (a, 0..) |v, i| {
+            dst[i] = @floatCast(v);
+        },
+        .bf16 => for (a, 0..) |v, i| {
+            const u: u32 = @bitCast(@as(f32, @floatCast(v)));
+            dst[i] = @intCast((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+        },
+        else => @compileError("castInto: an activation domain of f64 or i8 needs no rounding"),
+    }
+}
+
+/// The contraction with a narrow activation: multiply in `.act`, sum in `.A`,
+/// and cast once at the boundary.
+///
+/// Unlike the f64 path, a f32 accumulator makes the result depend on the
+/// summation order — that is the price of the wider lanes, and the reason the
+/// integer interior (exact) is the only one that stays bit-reproducible.
+fn dotNarrow(comptime len: usize, comptime K: type, qa: []const K.ActT, b: []align(1) const K.W) K.A {
     if (len < SIMD_MIN_K or SIMD_VL <= 1) {
-        var s: f64 = 0.0;
-        for (0..len) |p| s += a[p] * K.decode(b[p]);
+        var s: K.A = 0.0;
+        for (0..len) |p| s += widenAct(K, qa[p]) * K.decode(b[p]);
         return s;
     }
-    var acc: @Vector(SIMD_VL, f64) = @splat(0.0);
+    var acc: @Vector(SIMD_VL, K.A) = @splat(0.0);
     var p: usize = 0;
     while (p + SIMD_VL <= len) : (p += SIMD_VL) {
-        const av: @Vector(SIMD_VL, f64) = a[p..][0..SIMD_VL].*;
-        const bv: @Vector(SIMD_VL, f64) = K.decodeVec(b[p..][0..SIMD_VL].*);
-        acc = @mulAdd(@Vector(SIMD_VL, f64), av, bv, acc);
+        const av = widenActVec(K, @as(@Vector(SIMD_VL, K.ActT), qa[p..][0..SIMD_VL].*));
+        const bv = K.decodeVec(b[p..][0..SIMD_VL].*);
+        acc = @mulAdd(@Vector(SIMD_VL, K.A), av, bv, acc);
     }
-    var s: f64 = @reduce(.Add, acc);
-    while (p < len) : (p += 1) s += a[p] * K.decode(b[p]);
+    var s: K.A = @reduce(.Add, acc);
+    while (p < len) : (p += 1) s += widenAct(K, qa[p]) * K.decode(b[p]);
+    return s;
+}
+
+fn dotCore(comptime len: usize, comptime K: type, a: []align(1) const f64, b: []align(1) const K.W) K.A {
+    if (len < SIMD_MIN_K or SIMD_VL <= 1) {
+        var s: K.A = 0.0;
+        for (0..len) |p| s += narrowF64(K.A, a[p]) * K.decode(b[p]);
+        return s;
+    }
+    var acc: @Vector(SIMD_VL, K.A) = @splat(0.0);
+    var p: usize = 0;
+    while (p + SIMD_VL <= len) : (p += SIMD_VL) {
+        const av: @Vector(SIMD_VL, K.A) = if (comptime K.A == f64)
+            a[p..][0..SIMD_VL].*
+        else
+            @floatCast(@as(@Vector(SIMD_VL, f64), a[p..][0..SIMD_VL].*));
+        const bv: @Vector(SIMD_VL, K.A) = K.decodeVec(b[p..][0..SIMD_VL].*);
+        acc = @mulAdd(@Vector(SIMD_VL, K.A), av, bv, acc);
+    }
+    var s: K.A = @reduce(.Add, acc);
+    while (p < len) : (p += 1) s += narrowF64(K.A, a[p]) * K.decode(b[p]);
     return s;
 }
 
@@ -843,8 +971,13 @@ pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []
         const a_scale = quantizeInto(&qa, a);
         return K.finishInt(dotInt(len, &qa, b), a_scale);
     }
-    const a_sum: f64 = if (K.affine) sumVec(len, a) else 0.0;
-    return K.finish(dotCore(len, C, a, b), a_sum);
+    if (comptime K.narrow_act) {
+        var qa: [len]K.ActT = undefined;
+        castInto(K, &qa, a);
+        return @floatCast(dotNarrow(len, K, &qa, b));
+    }
+    const a_sum: K.A = if (K.affine) narrowF64(K.A, sumVec(len, a)) else 0.0;
+    return @floatCast(K.finish(dotCore(len, K, a, b), a_sum));
 }
 
 /// Fused dense layer: `out = alpha * (A @ B') + beta * C`, flat row-major.
@@ -890,7 +1023,6 @@ pub fn gemmInto (
      comptime c_len:usize
  ) void {
      const K = codecOf(C);
-     comptime assertF64Boundary(K);
      if (comptime K.int8) {
          comptime {
              if (!transB)
@@ -906,25 +1038,44 @@ pub fn gemmInto (
                  dst[i * n + j] = alpha * s + beta * cj;
              }
          }
+     } else if (comptime K.narrow_act) {
+         for (0..m) |i| {
+             const a_row = a[i * k ..][0..k];
+             // Round the row once, not once per output column — the same hoist
+             // the integer interior needs, for the same reason.
+             var qa: [k]K.ActT = undefined;
+             castInto(K, &qa, a_row);
+             for (0..n) |j| {
+                 const s: f64 = @floatCast(if (transB)
+                     dotNarrow(k, K, &qa, b[j * k ..][0..k])
+                 else blk: {
+                     var t: K.A = 0.0;
+                     for (0..k) |p| t += widenAct(K, qa[p]) * K.decode(b[p * n + j]);
+                     break :blk t;
+                 });
+                 const cj = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
+                 dst[i * n + j] = alpha * s + beta * cj;
+             }
+         }
      } else for (0..m) |i| {
          const a_row = a[i * k ..][0..k];
          // The affine correction is `zero * Σa` and `Σa` does not depend on the
          // output column, so it is computed once per row instead of once per
          // (row, column) — the affine codec would otherwise double the flops of
          // an m=1 policy matmul.
-         const a_sum: f64 = if (K.affine) sumVec(k, a_row) else 0.0;
+         const a_sum: K.A = if (K.affine) narrowF64(K.A, sumVec(k, a_row)) else 0.0;
          for (0..n) |j| {
-             const s: f64 = if (transB)
-                 K.finish(dotCore(k, C, a_row, b[j * k ..][0..k]), a_sum)
+             const s: f64 = @floatCast(if (transB)
+                 K.finish(dotCore(k, K, a_row, b[j * k ..][0..k]), a_sum)
              else blk: {
                  // transB=false walks B with stride n (column-major over a
                  // row-major weight), so the contraction is not contiguous and
                  // stays scalar. The dequantization still applies once, to the
                  // contraction result.
-                 var t: f64 = 0.0;
-                 for (0..k) |p| t += a_row[p] * K.decode(b[p * n + j]);
+                 var t: K.A = 0.0;
+                 for (0..k) |p| t += narrowF64(K.A, a_row[p]) * K.decode(b[p * n + j]);
                  break :blk K.finish(t, a_sum);
-             };
+             });
              const cj= if (c_len==1) c[0] else if (c_len==n) c[j] else c[i*n+j];
              dst[i*n+j]= alpha*s+beta*cj;
          }

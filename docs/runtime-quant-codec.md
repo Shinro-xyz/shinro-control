@@ -119,6 +119,42 @@ unsigned codes and storing signed codes differ by a constant 128 that the zero p
 absorbs exactly (`q_u8 − zero_u8 = q_i8 − zero_i8`), so `q8a` covers every case `U8A`
 would, with one blob type instead of two.
 
+### The compute domain: storage and arithmetic are separate knobs
+
+`weight_encoding` says how the weights are *stored*. `compute` says what type the
+contraction *multiplies in* — one value per graph, because it is an arithmetic policy
+rather than a packing step:
+
+| `compute` | activation operand | accumulator | note |
+| --- | --- | --- | --- |
+| `f64` | f64 | f64 | default; byte-for-byte the pre-existing kernel |
+| `f32` | f32 | f32 | f64 or f32 storage, products in f32 |
+| `f16` | f16 | **f32** | f16×f16 widening multiply, `fmlal`-shaped on aarch64 |
+| `bf16` | bf16 | **f32** | bf16×bf16 widening multiply, `vdpbf16ps`-shaped on AVX512-BF16 |
+| `i8` | i8 | i32 | the integer interior, exact |
+
+The accumulator is always **one notch wider** than the activation, and the boundary
+converts once per output element. Narrowing the *accumulator* below the operands is
+refused at comptime: it loses digits in a way no storage format does.
+
+Two things this deliberately does not do. It does not narrow the **workspace** — the
+activation is rounded into the compute domain at the contraction and the result comes
+back as f64, so the graph is islands of narrow arithmetic in an f64 sea. And it does
+not promise throughput: with the workspace still f64, a `f16` compute domain pays a
+conversion per element that a target with a widening multiply amortises and a target
+without one does not (see the instruction-count table in the measurements section).
+
+Measured on go2 through the C ABI, 32-tick rollouts — the error moves with the knob,
+which is how you know it is reached and not silently ignored:
+
+| weights | compute | rel. error |
+| --- | --- | --- |
+| f64 | f64 | **0** |
+| f64 | f32 | 1.60e-07 |
+| f32 | f32 | 1.60e-07 |
+| f16 | f32 | 1.93e-04 |
+| f16 | f16 | 3.09e-04 |
+
 The accuracy and tick tables further down are **guidance for choosing**, not gates on
 what exists: they say which encoding suits which policy, not which ones the runtime
 offers.
@@ -178,10 +214,12 @@ pub fn dot(comptime len: usize, comptime C: type,
 
 `gemmInto` (`:502`), `matvecInto` (`:171`), `conv.forwardInto` (`conv.zig:292`)
 and `lstm_cell`/`gru_cell`/`rnn_cell` (`linalg.zig:654/:700/:758`) take the same
-`comptime C: type`. Only the **weight** operand's type is derived: activations,
-biases, recurrent states and destinations stay `f64`, which is invariant 2 made
-visible in the signature. `assertF64Boundary` turns an `acc = .f32` codec into a
-compile error rather than a silent precision drop.
+`comptime C: type`. The **weight** operand's type is derived from the codec, and so
+is the activation operand's *when the codec declares a compute domain* — but the
+boundary is not: biases, recurrent states, destinations, the workspace and every host
+port stay `f64`, and each kernel casts its result once on the way out. That cast is
+what replaced `assertF64Boundary`: the invariant ("the ABI is f64") is now enforced
+by construction instead of by refusing a codec.
 
 ## Comptime binding in `lower.zig` (implemented)
 
@@ -189,9 +227,12 @@ compile error rather than a silent precision drop.
 back into a **type** at comptime. Three pieces, all generated:
 
 ```zig
-pub const QTag = enum { f64, f32, f16, bf16, q8 };
+pub const Compute = enum { f64, f32, f16, bf16, i8 };
+pub const act: Compute = .f64;                     // one value per graph
+pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };
 pub const qtag     = [_]QTag{ .f64, .f32, ... };   // dense: one entry per node
 pub const scale_of = [_]f64{ 1.0, 0.25, ... };     // read only for a .q8 tag
+pub const zero_of  = [_]f64{ 0.0, 0.0, ... };      // read only for a .q8a tag
 ```
 
 `lower.zig` maps a weight node to its codec and its blob in two helpers, so each
@@ -500,8 +541,11 @@ Three things stand between here and W8A8, and none of them is a codec:
    (A static calibrated scale could, but the quantize arithmetic is still
    per-tick.)
 2. **The workspace is f64.** `buf: [buf_len]f64` in the VM holds every
-   intermediate; int8 activations need a second buffer (or bit-packing) plus a
-   decision about which nodes read which buffer.
+   intermediate, so a compute domain is *contraction-local*: the activation is
+   rounded into it at the dot and the result returns as f64. Narrowing the
+   workspace itself — every node's slot, every elementwise op, one conversion at
+   the ports — is the step that would make `compute` a throughput win on a target
+   without a widening multiply, and it is not done.
 3. **Every elementwise op is involved**, not just the contraction operands:
    `add`, `mul`, `softmax`, `tanh`/`sigmoid`, the KF/MPC paths. Meanwhile `inv`,
    `cholesky` and `.solve_qp` must stay f64, so the graph splits into quantized
@@ -539,7 +583,11 @@ Still deferred, deliberately:
 4. **int8 on recurrent cells — landed, measured, not adopted.** `Cells(CW, CR)` closed
    the gap, and the measurement closed the case: 6.7e-2 storage and 9.9e-2 interior
    against f16's 4.7e-4, with per-row scales recovering only to 4.0e-2.
-5. **Block decoding** (`blk` is still refused) and **fp8** (Zig has no `f8`; a
+5. **A narrow workspace** — the one change that turns `compute` into a throughput
+   win on a target without a widening multiply. Every node's slot, the elementwise
+   ops and the port conversion move to f32 together; `linalg.Act` already gives the
+   contractions the right type, so the work is the VM's buffer, not the kernels.
+6. **Block decoding** (`blk` is still refused) and **fp8** (Zig has no `f8`; a
    256-entry LUT would be the implementation).
 
 ## Why this order

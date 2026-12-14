@@ -1135,8 +1135,21 @@ pub fn Vm(comptime Ctx: type) type {
         /// carries. Everything else never exists, which is the point: a graph with
         /// f32 weights compiles one gemm, not five. The int8 prong carries its scale
         /// in the type, read from the baked `scale_of` table.
+        /// The graph's compute domain as an `Elem`. One value per graph: the
+        /// emitter names the type the contractions multiply in and `la.Act`
+        /// rewrites every codec through it.
+        fn actElem() la.Elem {
+            return switch (g.act) {
+                .f64 => .f64,
+                .f32 => .f32,
+                .f16 => .f16,
+                .bf16 => .bf16,
+                .i8 => .i8,
+            };
+        }
+
         fn codecAt(comptime wi: usize) type {
-            return switch (comptime g.qtag[wi]) {
+            const base = switch (comptime g.qtag[wi]) {
                 .f64 => la.F64,
                 .f32 => la.F32,
                 .f16 => la.F16,
@@ -1147,6 +1160,9 @@ pub fn Vm(comptime Ctx: type) type {
                 .q8a => la.Q8A(comptime g.scale_of[wi], comptime g.zero_of[wi]),
                 .q8x8 => la.Q8x8(comptime g.scale_of[wi]),
             };
+            // `.f64` returns `base` unchanged, so a graph that keeps the default
+            // compiles to exactly the kernel it did before this knob existed.
+            return la.Act(base, comptime actElem());
         }
 
         /// The typed weight slice for a node, read from the blob its encoding chose.

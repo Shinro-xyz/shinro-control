@@ -704,3 +704,99 @@ test "attention: the scale sentinel and a sharp scale land where they should" {
     try std.testing.expectApproxEqAbs(@as(f64, 10.0), sharp[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 10.0), sharp[1], 1e-9);
 }
+
+// ─── activation domains (narrow *compute*, not just narrow storage) ──────────
+//
+// `la.Act(C, .x)` re-instantiates a weight codec with a compute domain: the
+// contraction rounds its activation into `.x`, multiplies there and accumulates
+// one notch wider. These tests pin three properties: `.f64` is the identity
+// codec, exact data survives f16/f32 compute bit for bit, and rounding data
+// stays inside the width's own precision rather than blowing up.
+
+test "act: .f64 re-instantiates nothing — a graph that does not ask is unchanged" {
+    comptime std.debug.assert(la.Act(la.F16, .f64) == la.F16);
+    comptime std.debug.assert(la.Act(la.F64, .f64) == la.F64);
+    comptime std.debug.assert(la.Act(la.F32, .f64) == la.F32);
+}
+
+test "act = f16: exact on f16-exact data, through the vector path" {
+    // k = 64 keeps the SIMD route (SIMD_MIN_K is the floor), and every operand is
+    // a multiple of 1/8 inside [-1, 1]: f16 holds them exactly, each product is
+    // exact in f32, and 64 of them sum exactly in a 24-bit mantissa — so any
+    // difference is the arithmetic, not the representation.
+    const k = 64;
+    const C = la.Act(la.F16, .f16);
+    var a: [k]f64 = undefined;
+    var w: [k]la.WElem(C) = undefined;
+    for (0..k) |i| {
+        a[i] = @as(f64, @floatFromInt(i % 5)) * 0.5 - 1.0;
+        w[i] = @floatCast(@as(f64, @floatFromInt(i % 7)) * 0.25 - 0.5);
+    }
+    var want: f64 = 0.0;
+    for (0..k) |i| want += a[i] * @as(f64, @floatCast(w[i]));
+    try std.testing.expectEqual(want, la.dot(k, C, &a, &w));
+}
+
+test "act = f32 over f64 storage: the compute domain is separable from storage" {
+    // The pair the guards used to refuse. f64 weights, f32 products and a f32
+    // accumulator; exact here for the same reason as above.
+    const k = 48;
+    const C = la.Act(la.F64, .f32);
+    comptime std.debug.assert(C.W == f64);
+    comptime std.debug.assert(C.A == f32);
+    var a: [k]f64 = undefined;
+    var w: [k]f64 = undefined;
+    for (0..k) |i| {
+        a[i] = @as(f64, @floatFromInt(i % 3)) * 0.5 - 0.5;
+        w[i] = @as(f64, @floatFromInt(i % 7)) * 0.25 - 0.75;
+    }
+    var want: f64 = 0.0;
+    for (0..k) |i| want += a[i] * w[i];
+    try std.testing.expectEqual(want, la.dot(k, C, &a, &w));
+}
+
+test "act = f16: a row that f16 cannot hold stays inside f16's own precision" {
+    const k = 64;
+    const C = la.Act(la.F16, .f16);
+    var a: [k]f64 = undefined;
+    var w: [k]la.WElem(C) = undefined;
+    for (0..k) |i| {
+        a[i] = @as(f64, @floatFromInt(i)) * 0.1 + 0.3; // not f16-representable
+        w[i] = @floatCast(@as(f64, @floatFromInt(i % 7)) * 0.25 - 0.5);
+    }
+    var want: f64 = 0.0;
+    for (0..k) |i| want += a[i] * @as(f64, @floatCast(w[i]));
+    const got = la.dot(k, C, &a, &w);
+    // f16 carries 11 mantissa bits, so ~5e-4 relative per element; a sum over k
+    // averages rather than accumulates that, and 5e-3 leaves room without
+    // accepting a broken decode.
+    try std.testing.expect(@abs(got - want) <= 5e-3 * @abs(want));
+}
+
+test "act: matvec and gemm hoist the rounding and agree with dot" {
+    // The two hoisted call sites: matvecInto rounds the vector once per matrix,
+    // gemmInto once per row. Each row's result must equal the per-row `dot`.
+    const k = 32;
+    const m = 3;
+    const C = la.Act(la.F16, .f16);
+    var a: [m * k]la.WElem(C) = undefined;
+    var v: [k]f64 = undefined;
+    for (0..k) |i| v[i] = @as(f64, @floatFromInt(i % 5)) * 0.25 - 0.5;
+    for (0..m * k) |i| a[i] = @floatCast(@as(f64, @floatFromInt(i % 9)) * 0.25 - 1.0);
+
+    var dst: [m]f64 = undefined;
+    la.matvecInto(&dst, m, k, C, &a, &v);
+    for (0..m) |i| {
+        try std.testing.expectEqual(la.dot(k, C, &v, a[i * k ..][0..k]), dst[i]);
+    }
+
+    // gemm is the same contraction seen as (1,k) @ (k,n): one activation row
+    // against the weight rows, so each output column is one `dot`.
+    const n = 3;
+    var g: [n]f64 = undefined;
+    var ones = [_]f64{1.0};
+    la.gemmInto(&g, 1, k, n, 1.0, 0.0, true, C, &v, &a, &ones, 1);
+    for (0..n) |j| {
+        try std.testing.expectEqual(la.dot(k, C, &v, a[j * k ..][0..k]), g[j]);
+    }
+}
