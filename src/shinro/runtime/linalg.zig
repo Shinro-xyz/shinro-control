@@ -311,6 +311,38 @@ pub fn WElem(comptime C: type) type {
     return codecOf(C).W;
 }
 
+/// Two independent codecs for a recurrent cell.
+///
+/// A cell contracts two *different* matrices: `x·Wᵀ` (input) and `h·Rᵀ`
+/// (recurrent). Their magnitudes differ, and an int8 scale is a property of one
+/// matrix, so a single codec cannot serve both — sharing it was why `_weight_tags`
+/// had to leave both sides on f64 for int8. `Cells(CW, CR)` splits them without
+/// changing one existing call: `codecW`/`codecR` fall back to the same codec when
+/// `C` is a bare float type or a single `Quant(..)`, so `rnn_cell(2, 3, f64, ..)`
+/// still means "f64 for both sides".
+pub fn Cells(comptime CW: type, comptime CR: type) type {
+    return struct {
+        pub const w_codec = CW;
+        pub const r_codec = CR;
+    };
+}
+
+/// The codec of a recurrent cell's input matrix `W`.
+fn codecW(comptime C: type) type {
+    return switch (@typeInfo(C)) {
+        .@"struct" => if (@hasDecl(C, "w_codec")) codecOf(C.w_codec) else codecOf(C),
+        else => codecOf(C),
+    };
+}
+
+/// The codec of a recurrent cell's recurrent matrix `R`.
+fn codecR(comptime C: type) type {
+    return switch (@typeInfo(C)) {
+        .@"struct" => if (@hasDecl(C, "r_codec")) codecOf(C.r_codec) else codecOf(C),
+        else => codecOf(C),
+    };
+}
+
 /// The kernels write f64 outputs and read f64 activations, so the accumulator
 /// must stay f64 until that boundary is widened too. Flipping `acc` to `f32`
 /// without touching the boundary would silently halve the compute precision of
@@ -1029,14 +1061,16 @@ pub fn lstm_cell(
     comptime I: usize,
     comptime C: type,
     x: []align(1) const f64,
-    w: []align(1) const WElem(C),
-    r: []align(1) const WElem(C),
+    w: []align(1) const WElem(codecW(C)),
+    r: []align(1) const WElem(codecR(C)),
     b: []align(1) const f64,
     h_prev: []align(1) const f64,
     c_prev: []align(1) const f64,
 ) [2 * H]f64 {
-    const gx = matvec(4 * H, I, C, w, x); // x·Wᵀ
-    const gh = matvec(4 * H, H, C, r, h_prev); // h·Rᵀ
+    const KW = codecW(C);
+    const KR = codecR(C);
+    const gx = matvec(4 * H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(4 * H, H, KR, r, h_prev); // h·Rᵀ
 
     var out: [2 * H]f64 = undefined;
     for (0..H) |j| {
@@ -1076,14 +1110,15 @@ pub fn gru_cell(
     comptime lbr: bool,
     comptime C: type,
     x: []align(1) const f64,
-    w: []align(1) const WElem(C),
-    r: []align(1) const WElem(C),
+    w: []align(1) const WElem(codecW(C)),
+    r: []align(1) const WElem(codecR(C)),
     b: []align(1) const f64,
     h_prev: []align(1) const f64,
 ) [H]f64 {
-    const K = codecOf(C);
-    const gx = matvec(3 * H, I, C, w, x); // x·Wᵀ
-    const gh = matvec(3 * H, H, C, r, h_prev); // h·Rᵀ
+    const KW = codecW(C);
+    const KR = codecR(C);
+    const gx = matvec(3 * H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(3 * H, H, KR, r, h_prev); // h·Rᵀ
 
     var z: [H]f64 = undefined;
     var r_g: [H]f64 = undefined;
@@ -1107,7 +1142,7 @@ pub fn gru_cell(
         var ghr: [H]f64 = undefined;
         for (0..H) |j| {
             var s: f64 = 0.0;
-            for (0..H) |p| s += K.decode(r[(2 * H + j) * H + p]) * rh[p];
+            for (0..H) |p| s += KR.decode(r[(2 * H + j) * H + p]) * rh[p];
             ghr[j] = s;
         }
         for (0..H) |j| {
@@ -1134,13 +1169,15 @@ pub fn rnn_cell(
     comptime I: usize,
     comptime C: type,
     x: []align(1) const f64,
-    w: []align(1) const WElem(C),
-    r: []align(1) const WElem(C),
+    w: []align(1) const WElem(codecW(C)),
+    r: []align(1) const WElem(codecR(C)),
     b: []align(1) const f64,
     h_prev: []align(1) const f64,
 ) [H]f64 {
-    const gx = matvec(H, I, C, w, x); // x·Wᵀ
-    const gh = matvec(H, H, C, r, h_prev); // h·Rᵀ
+    const KW = codecW(C);
+    const KR = codecR(C);
+    const gx = matvec(H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(H, H, KR, r, h_prev); // h·Rᵀ
     var out: [H]f64 = undefined;
     for (0..H) |j| out[j] = std.math.tanh(gx[j] + gh[j] + b[j] + b[H + j]);
     return out;
