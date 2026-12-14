@@ -89,6 +89,13 @@ row** rather than once per `(row, column)` — it does not depend on the output
 column, and without the hoist an `m = 1` policy matmul would double its flops.
 `conv` and the cells go through `dot`, which sums its own activation.
 
+The encoding machinery itself is `runtime/quant.zig` — what a stored weight *is*,
+how a code becomes a number, and the three interiors (f64, narrow-float, int8). It
+takes slices and comptime parameters and knows nothing about graphs, the VM or the
+workspace, so it is testable on its own. `runtime/simd.zig` holds the lane widths both
+files need, and `linalg.zig` keeps the sweeps and re-exports the codecs, so `la.F16`
+still names a codec and every caller keeps one import.
+
 ### The capability surface
 
 What the runtime can be *asked for* is a separate question from what a given policy
@@ -212,8 +219,8 @@ pub fn dot(comptime len: usize, comptime C: type,
            b: []align(1) const la.WElem(C)) f64;
 ```
 
-`gemmInto` (`:502`), `matvecInto` (`:171`), `conv.forwardInto` (`conv.zig:292`)
-and `lstm_cell`/`gru_cell`/`rnn_cell` (`linalg.zig:654/:700/:758`) take the same
+`gemmInto`, `matvecInto`, `conv.forwardInto` (`conv.zig`) and
+`lstm_cell`/`gru_cell`/`rnn_cell` (`linalg.zig`) take the same
 `comptime C: type`. The **weight** operand's type is derived from the codec, and so
 is the activation operand's *when the codec declares a compute domain* — but the
 boundary is not: biases, recurrent states, destinations, the workspace and every host
