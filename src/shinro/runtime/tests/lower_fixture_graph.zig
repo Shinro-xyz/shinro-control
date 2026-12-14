@@ -144,6 +144,8 @@ pub const const_blob_q8 = [_]i8{ 64, -127 };
 
 // Weight storage encoding, one dense entry per node (mirrors graph_data.zig). Every
 // node of this fixture is f64; scale_of is only read for a .q8 tag.
+pub const Compute = enum { f64, f32, f16, bf16, i8 };
+pub const act: Compute = .f64;
 pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };
 pub const qtag = [_]QTag{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .q8, .f64, .f64 };
 pub const scale_of = [_]f64{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0.5, 1, 1 };

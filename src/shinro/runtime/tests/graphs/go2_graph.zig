@@ -103,6 +103,8 @@ pub const nodes = [_]Node{
     .{ .op = .mul, .inputs = &.{ 20, 21 }, .rows = 12, .cols = 1, .aux = 0, .vec = true },
     .{ .op = .out, .inputs = &.{22}, .rows = 12, .cols = 1, .aux = 0, .vec = true },
 };
+pub const Compute = enum { f64, f32, f16, bf16, i8 };
+pub const act: Compute = .f64;
 pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };
 pub const qtag = [_]QTag{.f64, .f64, .f64, .f64, .f64, .f32, .f64, .f64, .f64, .f32, .f64, .f64, .f64, .f32, .f64, .f64, .f64, .f32, .f64, .f64, .f64, .f64, .f64, .f64,};
 pub const scale_of = [_]f64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,};

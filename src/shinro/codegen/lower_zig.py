@@ -91,6 +91,7 @@ def lower_zig(
     fold: bool = True,
     reuse: bool = True,
     weight_encoding: str = "f32",
+    compute: str = "f64",
 ) -> None:
     """Serialize a composed graph into a Zig data table at ``out_path``.
 
@@ -192,6 +193,11 @@ def lower_zig(
         state_offsets.append(acc)
         acc += _output_size(g, name)
 
+    if compute not in _COMPUTE_DOMAINS:
+        raise ValueError(
+            f"unknown compute domain {compute!r} — expected one of {', '.join(_COMPUTE_DOMAINS)}"
+        )
+
     # --- schema-driven bake: collect per-op tables + encode every node ---
     # The tables are pre-seeded with every schema-declared name so a table is
     # always emitted (empty when the graph has no such node), matching the
@@ -253,6 +259,12 @@ def lower_zig(
     # that is not a narrow constant, including all non-const nodes, so the tables
     # are always exactly `nodes.len` long and `qtag[wi]` can never be an
     # out-of-bounds read in the VM.
+    # The *compute* domain: which type the contractions multiply in. One value
+    # per graph, not per node — it is an arithmetic policy, not a storage format.
+    # The accumulator follows one notch wider, derived in `linalg.Act`.
+    lines.append("pub const Compute = enum { f64, f32, f16, bf16, i8 };")
+    lines.append(f"pub const act: Compute = .{compute};")
+    lines.append("")
     lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };")
     lines.append("")
     lines.append(
@@ -799,6 +811,13 @@ def _remove_stale(directory: str, name: str) -> None:
 # encoding instantiates one kernel and the others are dead-code-eliminated.
 #
 # The tag names match the emitted ``QTag`` enum members.
+
+# Which type a contraction multiplies in. `f64` is the ordinary path and emits
+# byte-for-byte what the runtime did before this existed; `f32`/`f16`/`bf16` round
+# the activation into that domain and accumulate one notch wider (always `f32`);
+# `i8` is the integer interior. A domain narrower than the storage is allowed on
+# purpose — it is a compute policy, not a packing step.
+_COMPUTE_DOMAINS = ("f64", "f32", "f16", "bf16", "i8")
 
 _WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
 
