@@ -203,6 +203,20 @@ pub fn build(b: *std.Build) void {
     const pool_tests = b.addTest(.{ .root_module = pool_test_mod });
     const run_pool_tests = b.addRunArtifact(pool_tests);
 
+    // types.zig unit tests: the generic dimensions every fixture leaves at its
+    // default. The committed graphs all declare act=.f64/ws=.f64, so without
+    // this module `zig build test` typechecks one instantiation of each kernel
+    // and nothing sweeps the workspace element (f64/f32/f16) or the weight
+    // codecs (bf16, and the integer Q8/Q8A/Q8x8 family) at all.
+    const types_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/types.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "linalg", .module = linalg_mod }},
+    });
+    const types_tests = b.addTest(.{ .root_module = types_test_mod });
+    const run_types_tests = b.addRunArtifact(types_tests);
+
     // Zig-native C-ABI test of the VM: the graph-agnostic lower.zig exposed to
     // tests/lower.zig as the `lower` module, plus the small committed fixture
     // graph (tests/lower_fixture_graph.zig) as its `graph_data`. Because the VM
@@ -245,6 +259,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_conv_tests.step);
     test_step.dependOn(&run_pool_tests.step);
+    test_step.dependOn(&run_types_tests.step);
     test_step.dependOn(&run_emosqp_tests.step);
     test_step.dependOn(&run_lower_tests.step);
 
@@ -262,6 +277,16 @@ pub fn build(b: *std.Build) void {
         .{ .name = "go2", .graph = "tests/graphs/go2_graph.zig", .data = "tests/graphs/go2_data.zig", .qp = false },
         .{ .name = "drone_gru", .graph = "tests/graphs/drone_gru_graph.zig", .data = "tests/graphs/drone_gru_data.zig", .qp = false },
         .{ .name = "mpc", .graph = "tests/graphs/mpc_graph.zig", .data = "tests/graphs/mpc_data.zig", .qp = true },
+        // Narrow-arithmetic fixtures: one tiny graph at four knob settings.
+        // These are what make `zig build test` instantiate the VM at a
+        // workspace element and a compute domain the shipped graphs never ask
+        // for, so `lower.zig`'s narrow arms are typechecked and run here rather
+        // than only inside a Python `.so` build. Each carries its own `tol`
+        // (the `[compile].oracle_tol` contract) in its vectors module.
+        .{ .name = "narrow_ws_f32", .graph = "tests/graphs/narrow_ws_f32_graph.zig", .data = "tests/graphs/narrow_ws_f32_data.zig", .qp = false },
+        .{ .name = "narrow_ws_f16", .graph = "tests/graphs/narrow_ws_f16_graph.zig", .data = "tests/graphs/narrow_ws_f16_data.zig", .qp = false },
+        .{ .name = "narrow_act_f32", .graph = "tests/graphs/narrow_act_f32_graph.zig", .data = "tests/graphs/narrow_act_f32_data.zig", .qp = false },
+        .{ .name = "narrow_act_bf16", .graph = "tests/graphs/narrow_act_bf16_graph.zig", .data = "tests/graphs/narrow_act_bf16_data.zig", .qp = false },
     };
     inline for (graph_fixtures) |spec| {
         const entry_mod = b.createModule(.{

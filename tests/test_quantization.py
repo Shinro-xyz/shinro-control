@@ -68,8 +68,10 @@ K, N = 6, 3
 H = 5
 
 # FP model constants for the narrow-compute bound: f32 has a 24-bit mantissa,
-# f16 an 11-bit one (relative half-ulp 2^-11 for normals, 2^-24 for f32).
+# f16 an 11-bit one (relative half-ulp 2^-11 for normals, 2^-24 for f32), and
+# bf16 an 8-bit one (7 fraction bits + the implicit bit, 2^-8).
 R16 = 2.0**-11
+RBF16 = 2.0**-8
 R32 = 2.0**-24
 U32 = 2.0**-24
 
@@ -758,6 +760,21 @@ def _feeds(seed: int = 6, n: int = 5) -> np.ndarray:
     return _shift_away_from_zero(rng.uniform(-2.0, 2.0, size=(n, K)))
 
 
+def _int8_interior_bound(W: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Bound for the int8 interior, whichever spelling reached it.
+
+    The fused ``q8x8`` tag and ``weight_encoding=q8`` + ``compute=i8`` are two
+    paths to one arithmetic — same codes, same scales, i32-exact accumulation —
+    measured identical on ``_feeds``, so they share this one formula:
+    integer-interior error is |x|·dW + |W|·dA + k·dW·dA with both roundings
+    at most half a step.
+    """
+    s_w = float(np.abs(x).sum())
+    s = float(np.abs(W).max()) / 127.0
+    a_s = float(np.abs(x).max()) / 127.0
+    return 0.5 * s * s_w + 0.5 * a_s * np.abs(W).sum(axis=1) + K * 0.25 * s * a_s
+
+
 def _bound(encoding: str, compute: str, W: np.ndarray, x: np.ndarray) -> np.ndarray:
     """Per-output analytic error bound for one (encoding, compute) case.
 
@@ -766,6 +783,14 @@ def _bound(encoding: str, compute: str, W: np.ndarray, x: np.ndarray) -> np.ndar
     to output j, and the terms add in absolute value.
     """
     s_w = float(np.abs(x).sum())
+    if compute == "i8":
+        # Checked before the per-encoding branches because an i8 interior adds
+        # activation quantization the weight-only q8/q8a bounds do not model.
+        # q8a cannot pair with i8 (quant.zig refuses the affine zero point at
+        # build time — see the dedicated refusal test), so the domain is q8 and
+        # q8x8 only; anything else fails loudly with "no bound model".
+        assert encoding in ("q8", "q8x8"), f"no bound model for {encoding}/i8"
+        return _int8_interior_bound(W, x)
     if encoding == "f16":
         # weight error <= |w| * 2^-11 per element (f16 normals by construction)
         return np.abs(W) @ np.abs(x) * R16
@@ -778,16 +803,16 @@ def _bound(encoding: str, compute: str, W: np.ndarray, x: np.ndarray) -> np.ndar
     if encoding == "q8x8":
         # integer interior: weight step s, dynamic activation step a_s,
         # error = |x|*dW + |W|*dA + k*dW*dA, with both roundings <= half a step
-        s = float(np.abs(W).max()) / 127.0
-        a_s = float(np.abs(x).max()) / 127.0
-        return 0.5 * s * s_w + 0.5 * a_s * np.abs(W).sum(axis=1) + K * 0.25 * s * a_s
-    # compute="f16" over f64 storage: activations round to f16 (relative 2^-11),
-    # weights widen to f32 in the f32 accumulator (2^-24), and <= 2K+4 f32
+        return _int8_interior_bound(W, x)
+    # compute="f16"/"bf16" over f64 storage: activations round to the compute
+    # element (relative 2^-11 / 2^-8), weights widen to f32 in the f32
+    # accumulator (quant.Act maps .f32/.f16/.bf16 => .f32), and <= 2K+4 f32
     # rounding steps accumulate with gamma = nu / (1 - nu).
-    assert compute == "f16" and encoding == "f64", f"no bound model for {encoding}/{compute}"
+    assert compute in ("f16", "bf16") and encoding == "f64", f"no bound model for {encoding}/{compute}"
+    r = R16 if compute == "f16" else RBF16
     S = np.abs(W) @ np.abs(x)
     gamma = (2 * K + 4) * U32 / (1.0 - (2 * K + 4) * U32)
-    return S * (R16 + R32 + R16 * R32 + (1.0 + R16) * (1.0 + R32) * gamma)
+    return S * (r + R32 + r * R32 + (1.0 + r) * (1.0 + R32) * gamma)
 
 
 def _int8_interior_reference(x: np.ndarray, W: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -817,6 +842,12 @@ _SO_CASES = [
     ("q8a", "f64", "q8a-affine"),
     ("q8x8", "f64", "q8x8-interior"),
     ("f64", "f16", "act-f16-compute"),
+    # The last two arrived late: the emitter accepted compute=bf16 and i8, the
+    # refusal text quoted oracle_tol guidance for them, and nothing in this file
+    # (or the fixtures — every one declares act=.f64) ever compiled them. An arm
+    # the emitter can produce must be reachable and proven.
+    ("f64", "bf16", "act-bf16-compute"),
+    ("q8", "i8", "act-i8-compute"),
 ]
 
 
