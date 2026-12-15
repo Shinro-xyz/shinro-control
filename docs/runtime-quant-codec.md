@@ -561,12 +561,20 @@ reported separately as `weight_encoding` / `nodes_quantized`.
 One step per output channel instead of one per tensor. This is what makes int8
 usable on a conv net: a single loud filter no longer sets the step for every quiet
 one. ResNet-18's first conv has a **42 000× spread** in per-filter `max|w|`, so a
-per-tensor step quantizes most filters to near-zero — measured drift against the
-f64 interpreter goes from **1.074 to 0.354** (20.6% → 6.8% relative) on a real,
-trained export, and from 3.051 to 1.889 on MobileNetV2. A controlled cell shows
-the mechanism exactly: two filters 1024× apart, both stored as all-127 codes,
-where the per-tensor step erases the quiet filter (drift 3.2e-1) and the
-per-channel step reproduces the f64 convolution **exactly** (1.4e-14).
+per-tensor step quantizes most filters to near-zero. A controlled cell shows the
+mechanism exactly: two filters 1024× apart, both stored as all-127 codes, where the
+per-tensor step erases the quiet filter (drift 3.2e-1) and the per-channel step
+reproduces the f64 convolution **exactly** (1.4e-14).
+
+On real photographs the difference is accuracy, not just drift. `shinro-bench`'s
+`scripts/cnn_quant_fidelity.py` runs ImageNet-preprocessed images against
+onnxruntime on the same model; over 1000 images, per-tensor `q8` gives up **0.7
+top-1 points on ResNet-18 and 1.7 on MobileNetV2**, while `q8c` gives up **0.0 and
+0.2** — inside the noise of the sample. MobileNetV2 is the documented worst case
+(a depthwise conv is one filter per channel), and it is where per-channel buys the
+most: 8 of the 12 points that per-tensor int8 loses. The same script at `f64` puts
+the compiled kernel within 3.3e-07 of onnxruntime with 100.0% argmax agreement,
+which is a statement about the compiler and not about the codec.
 
 The steps are not comptime: they ride the weight blob. `q8c` is a fourth reading
 of the `cst_q8` blob, and its `4 * cout` bytes of little-endian f64 are appended
