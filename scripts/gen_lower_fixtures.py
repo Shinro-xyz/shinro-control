@@ -82,11 +82,83 @@ FI = {
         "obs_cfg": {"input_name": "state"},
         "desc": "real eco-drone GRU, H=128 (fused GRU cell + live state)",
     },
+    # ── narrow-arithmetic fixtures ──────────────────────────────────────────
+    # Same tiny graph at four knob settings, so `zig build test` instantiates
+    # the VM at a workspace element and a compute domain the shipped graphs
+    # never ask for. Without these, `workspace` and `compute` reach the artifact
+    # only through a Python `.so` build; `lower.zig`'s narrow arms are never
+    # typechecked by the Zig test step at all.
+    #
+    # `tol` is the drift these are allowed against the f64 interpreter that
+    # produced the vectors — the same contract as `[compile].oracle_tol`, and
+    # set from the element's unit roundoff (see the measurement in the lab note)
+    # rather than tuned until green.
+    "narrow_ws_f32": {
+        "kind": "narrow",
+        "workspace": "f32",
+        "tol": 1e-5,
+        "desc": "4-wide dense+tanh, workspace = f32 (compute inherits it)",
+    },
+    "narrow_ws_f16": {
+        "kind": "narrow",
+        "workspace": "f16",
+        "tol": 2e-2,
+        "desc": "4-wide dense+tanh, workspace = f16 (compute inherits it)",
+    },
+    "narrow_act_f32": {
+        "kind": "narrow",
+        "compute": "f32",
+        "tol": 1e-5,
+        "desc": "4-wide dense+tanh, f64 workspace + f32 compute domain",
+    },
+    "narrow_act_bf16": {
+        "kind": "narrow",
+        "compute": "bf16",
+        "tol": 2e-1,
+        "desc": "4-wide dense+tanh, f64 workspace + bf16 compute domain",
+    },
 }
+
+
+def _narrow_graph():
+    """The graph the four ``narrow_*`` fixtures share.
+
+    A 4-wide dense layer plus a tanh, and a second tanh on a recurrent state
+    input. Small enough to read in the emitted table; wide enough that a narrow
+    element must actually round — the gemm sums four products and tanh is a
+    transcendental, so both the contraction interior and an elementwise op sit on
+    the path, and the input/output ports exercise the boundary casts.
+
+    Deliberately no scaled (int8) weight: a narrow `compute` domain is only legal
+    when every codec in the graph accumulates in f64, which a scaled one cannot.
+    The int8 interior is covered by the kernels' own tests and by the Python
+    `q8 + compute=i8` case.
+    """
+    import numpy as np
+
+    from shinro.codegen.compose import ComposedGraph
+    from shinro.codegen.tracing import Graph
+
+    rng = np.random.default_rng(0)
+    S = 4
+    w = rng.uniform(-1.0, 1.0, (S, S))
+    b = rng.uniform(-1.0, 1.0, S)
+
+    g = Graph()
+    x = g.input("x", (S,))
+    r = g.input("r", (S,))
+    wi = g.emit("const", [], (S, S), value=w)
+    bi = g.emit("const", [], (S,), value=b)
+    h = g.emit("gemm", [x, wi, bi], (S,), transB=True)
+    g.output("y", g.emit("tanh", [h], (S,)))
+    g.output("r", g.emit("tanh", [r], (S,)))
+    return ComposedGraph(graph=g, inputs=["x", "r"], outputs=["y"], state_outputs=["r"])
 
 
 def _build_composed(name: str, spec: dict[str, Any], bench_root: Path):
     """Build the ComposedGraph for one fixture spec."""
+    if spec["kind"] == "narrow":
+        return _narrow_graph()
     if spec["kind"] == "classical":
         from shinro.scenarios import recipes
 
@@ -177,6 +249,11 @@ def generate(name: str, spec: dict[str, Any], bench_root: Path, out_dir: Path) -
     cg = _build_composed(name, spec, bench_root)
     if spec["kind"] == "classical":
         source = f"recipes.{spec['recipe']}()"
+    elif spec["kind"] == "narrow":
+        knobs = ", ".join(
+            f"{k}={spec[k]}" for k in ("weight_encoding", "compute", "workspace") if k in spec
+        )
+        source = f"_narrow_graph() with {knobs}"
     else:
         root = REPO if spec["root"] == "repo" else bench_root
         source = str(root / spec["model"])
@@ -186,7 +263,13 @@ def generate(name: str, spec: dict[str, Any], bench_root: Path, out_dir: Path) -
     )
     graph_path = out_dir / f"{name}_graph.zig"
     data_path = out_dir / f"{name}_data.zig"
-    lower_zig(cg, str(graph_path))
+    lower_zig(
+        cg,
+        str(graph_path),
+        weight_encoding=spec.get("weight_encoding", "f32"),
+        compute=spec.get("compute"),
+        workspace=spec.get("workspace", "f64"),
+    )
     graph_path.with_name(graph_path.stem + "_manifest.json").unlink(missing_ok=True)
     _rename_sidecars(name, graph_path)
     _rewrite_header(graph_path, header)
@@ -217,16 +300,23 @@ def main() -> int:
     bench_root = Path(args.bench_root).resolve()
 
     names = args.only or list(FI)
+    written: list[Path] = []
     for name in names:
         try:
             generate(name, FI[name], bench_root, out_dir)
         except FileNotFoundError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+        written += [out_dir / f"{name}_graph.zig", out_dir / f"{name}_data.zig"]
     # Normalize formatting so regenerating is a no-op against the committed
     # files (lower_zig's output is not necessarily zig-fmt clean).
+    #
+    # Format ONLY what this run wrote. `zig fmt <dir>` rewrites every fixture, and
+    # the committed ones predate the current formatter — a `--only` run would
+    # reformat graphs it never generated (one qtag line exploding into forty),
+    # burying the real diff in churn that has to be reverted by hand.
     if shutil.which("zig"):
-        subprocess.run(["zig", "fmt", str(out_dir)], check=False)
+        subprocess.run(["zig", "fmt", *map(str, written)], check=False)
     print(f"\nwrote fixtures to {out_dir}")
     return 0
 
