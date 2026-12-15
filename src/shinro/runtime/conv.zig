@@ -231,6 +231,17 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// rode its `c_len == n` per-column case, i.e. one value per output
         /// channel.
         ///
+        /// The integer interior takes the opposite loop order. A patch depends
+        /// only on its position, but it sits inside the channel loop, and
+        /// `la.dot`'s int8 arm quantizes its activation operand on every call —
+        /// so a patch was quantized `cout_s` times (resnet18's first layer: 64
+        /// x 3136 patches x 576 elements = 115.6M element-ops, the same count as
+        /// its MACs). Moving the position loop outside quantizes each patch once
+        /// and calls `dotInt` directly. The layout contract does not move with
+        /// it: `dst[o*spatial_out + j]` is still channel-major, and the writes
+        /// were always disjoint and unaccumulated, so only the order of
+        /// independent stores changes.
+        ///
         /// `w` is one group's row block: the shared block when `shared`, otherwise
         /// this group's own. The caller decides, because only the row count says
         /// which convention the weight was baked for.
@@ -248,6 +259,23 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     @compileError("conv: per-sample bias must be (cout_s,) or a scalar");
             }
             im2col(x, cols);
+            const K = la.codecOf(C);
+            if (comptime K.int8) {
+                // Position outer, channel inner: one quantization per patch. The
+                // f64/narrow paths below are untouched, so a graph that does not
+                // compute in integers compiles to the kernels it always did.
+                var qa: [patch_len]i8 = undefined;
+                for (0..spatial_out) |j| {
+                    const a_scale = la.quantizeInto(&qa, cols[j * patch_len ..][0..patch_len]);
+                    for (0..cout_s) |o| {
+                        const wrow = w[o * patch_len ..][0..patch_len];
+                        const bias = if (bias_len == 1) b[0] else b[o];
+                        dst[o * spatial_out + j] =
+                            K.finishInt(la.dotInt(patch_len, &qa, wrow), a_scale) + bias;
+                    }
+                }
+                return;
+            }
             for (0..cout_s) |o| {
                 const wrow = w[o * patch_len ..][0..patch_len];
                 const bias = if (bias_len == 1) b[0] else b[o];
