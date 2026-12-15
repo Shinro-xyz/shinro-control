@@ -181,6 +181,38 @@ test "Q8A affine: finish subtracts zero * a_sum" {
     try std.testing.expectEqual(-2.25, 0.5 * (sym / 0.5 - 3.0 * sum_a));
 }
 
+test "a scaled codec under a narrow activation still dequantizes" {
+    // The regression guard for the pair `weight_encoding = q8` +
+    // `compute = f16`: `decode()` returns the raw *code* for an integer element
+    // and the scale is applied once per contraction by `finish`, so the narrow
+    // path (`dotNarrow`) has to finish the row itself. Without that it returns
+    // the contraction in code units — a factor of `1/scale`, not a rounding —
+    // and every q8 weight goes dequantized-but-unscaled. The scale here is a
+    // power of two so the expected value is exact and a missing finish shows up
+    // as a doubled result rather than as an arguable error bar.
+    const Q8n = la.Act(la.Q8(0.5), .f32);
+    const codes = [_]i8{ 4, -6, 10, 2 };
+    const a = [_]f64{ 1.0, 0.5, -0.25, 2.0 };
+    // sum a*code = 4 - 3 - 2.5 + 4 = 2.5, times the 0.5 scale = 1.25.
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), la.dot(f64, 4, Q8n, &a, &codes), 1e-6);
+
+    // The fused 8-bit codec reaches the same arithmetic through the integer
+    // interior's `finishInt`, so the two spellings must agree.
+    const Q8x8n = la.Act(la.Q8x8(0.5), .f32);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), la.dot(f64, 4, Q8x8n, &a, &codes), 1e-6);
+}
+
+test "an affine codec under a narrow activation subtracts the zero point" {
+    // The affine twin of the test above: `finish` is `scale * (s - zero*a_sum)`,
+    // so the narrow path needs `sum(activation)` as well as the scale. Treating
+    // an affine codec as symmetric would answer 0.5*10 = 5.0 instead of 3.0.
+    const Q8An = la.Act(la.Q8A(0.5, 2), .f16);
+    const codes = [_]i8{ 4, 6 };
+    const a = [_]f64{ 1.0, 1.0 };
+    // s = 4 + 6 = 10, a_sum = 2, zero = 2: 0.5 * (10 - 2*2) = 3.0.
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), la.dot(f64, 2, Q8An, &a, &codes), 1e-6);
+}
+
 test "Q8x8 below the interior floor: a short contraction decodes instead" {
     // `dot` runs the integer interior only at `len >= I8_MIN_K` (32): the
     // two-pass activation prologue cannot pay for itself below that, so a short

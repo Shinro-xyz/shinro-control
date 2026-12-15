@@ -287,6 +287,11 @@ pub fn build(b: *std.Build) void {
         .{ .name = "narrow_ws_f16", .graph = "tests/graphs/narrow_ws_f16_graph.zig", .data = "tests/graphs/narrow_ws_f16_data.zig", .qp = false },
         .{ .name = "narrow_act_f32", .graph = "tests/graphs/narrow_act_f32_graph.zig", .data = "tests/graphs/narrow_act_f32_data.zig", .qp = false },
         .{ .name = "narrow_act_bf16", .graph = "tests/graphs/narrow_act_bf16_graph.zig", .data = "tests/graphs/narrow_act_bf16_data.zig", .qp = false },
+        // Real models at a narrow workspace, i.e. the op arms the four synthetic
+        // narrow fixtures cannot reach: conv + pool, and the fused recurrent
+        // cell. Both were handing the f32 buffer to kernels still declared f64.
+        .{ .name = "narrow_ws_f32_conv", .graph = "tests/graphs/narrow_ws_f32_conv_graph.zig", .data = "tests/graphs/narrow_ws_f32_conv_data.zig", .qp = false },
+        .{ .name = "narrow_ws_f32_cells", .graph = "tests/graphs/narrow_ws_f32_cells_graph.zig", .data = "tests/graphs/narrow_ws_f32_cells_data.zig", .qp = false },
     };
     inline for (graph_fixtures) |spec| {
         const entry_mod = b.createModule(.{

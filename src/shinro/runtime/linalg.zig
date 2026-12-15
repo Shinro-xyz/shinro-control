@@ -410,6 +410,17 @@ inline fn tanhOf(comptime T: type, x: T) T {
     return std.math.tanh(x);
 }
 
+/// `a ** b` for a narrow element, widening f16 to f32 first.
+///
+/// `std.math.pow` has no f16 instantiation in Zig 0.16 (same gap as `tanh`), so
+/// a narrow workspace would otherwise fail to compile the moment a `.pow` node
+/// appeared. f32 and f64 take the direct path, which keeps the f64 workspace
+/// bit-identical to the un-narrowed code.
+pub inline fn powOf(comptime T: type, a: T, b: T) T {
+    if (comptime T == f16) return @floatCast(std.math.pow(f32, @as(f32, a), @as(f32, b)));
+    return std.math.pow(T, a, b);
+}
+
 /// Elementwise hyperbolic tangent: `out[i] = tanh(a[i])`. Shape-preserving.
 pub fn tanh (comptime T: type, comptime m: usize, a: []align(1) const T) [m]T {
     var result: [m]T= undefined;
@@ -674,7 +685,7 @@ pub fn gemmInto (
                      else blk: {
                          var t: K.A = 0.0;
                          for (0..k) |p| t += quant.widenAct(K, a_row[p]) * K.decode(b[p * n + j]);
-                         break :blk t;
+                         break :blk quant.finishNarrow(K, t, a_row);
                      });
                      const cj: f64 = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
                      dst[i * n + j] = @floatCast(alpha * s + beta * cj);
