@@ -191,7 +191,11 @@ def lower_zig(
     # Slots are appended after the live set, so with the default f64 workspace
     # nothing is allocated and `offsets`/`buf_len` are byte-for-byte unchanged.
     cst_slots = [0] * len(g.nodes)
-    if WORKSPACE_BYTES[workspace] != 8:
+    # `.get`, not `[...]`: the workspace validation is below (it needs the graph
+    # folded first), so an invalid element must reach that error with its reason
+    # attached rather than dying here as a bare KeyError on the bytes table.
+    # `compute_live_intervals` above already reads it the same way.
+    if WORKSPACE_BYTES.get(workspace, 8) != 8:
         extra = 0
         for _i, _node in enumerate(g.nodes):
             # "const" is the graph op; "cst" is the *encoded* op _encode_node
@@ -918,11 +922,18 @@ WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
 # per-tick activation scale cannot ride in a comptime type, which is the design's
 # own limit) — both are named, with their reason, in the refusal. See
 # docs/runtime-narrow-vm.md.
-WORKSPACE_ELEMS = ("f64", "f32", "f16")
+#
+# Derived from the bytes table rather than listed a second time: one of the two
+# was missing an entry and a bare `WORKSPACE_BYTES[workspace]` therefore raised
+# KeyError before the refusal below could name the problem. Same reasoning as
+# `_COMPUTE_DOMAINS` — a hand-maintained duplicate drifts silently.
 
 #: Bytes per workspace element, for the RAM figures the manifest reports. Only the
 #: workspace scales with this: the C-ABI ports and the baked blobs stay f64.
 WORKSPACE_BYTES = {"f64": 8, "f32": 4, "f16": 2}
+
+#: The accepted elements, in the order the refusal message lists them.
+WORKSPACE_ELEMS = tuple(WORKSPACE_BYTES)
 
 # Module-private aliases: the knobs are validated here and by the scenario spec,
 # and two hand-maintained lists would drift silently.
