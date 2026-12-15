@@ -488,13 +488,13 @@ pub fn Vm(comptime Ctx: type) type {
                     // slots for it.
                     if (left.vec) {
                         // vecmat: (k,) @ (k, n) -> (n,) — a genuinely 1-D left operand
-                        la.vecmatInto(out, left.rows, node.rows, a, b);
+                        la.vecmatInto(f64, out, left.rows, node.rows, a, b);
                     } else if (right.vec) {
                         // matvec: (m, k) @ (k,) -> (m,)
-                        la.matvecInto(out, node.rows, right.rows, la.F64, a, b);
+                        la.matvecInto(f64, out, node.rows, right.rows, la.F64, a, b);
                     } else {
                         // matmul: (m, k) @ (k, n) -> (m, n); also covers (m,1)@(1,n) (k=1)
-                        la.matmulInto(out, node.rows, left.cols, node.cols, a, b);
+                        la.matmulInto(f64, out, node.rows, left.cols, node.cols, a, b);
                     }
                 },
                 .add => ew2(g.nodes[0..], node, i, &workspace, .add),
@@ -774,7 +774,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // of its source node: `codecAt` turns the baked tag into the
                     // kernel's codec type and `weightsAt` reads the blob that tag
                     // chose. One arm, one kernel per encoding present in the graph.
-                    la.gemmInto(out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi, &workspace), c, clen);
+                    la.gemmInto(f64, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi, &workspace), c, clen);
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
                 // conv.Conv2d (im2col → the channel-major contraction), with

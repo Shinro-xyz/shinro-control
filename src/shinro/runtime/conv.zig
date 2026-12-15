@@ -279,7 +279,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                 // compute in integers compiles to the kernels it always did.
                 var qa: [patch_len]i8 = undefined;
                 for (0..spatial_out) |j| {
-                    const a_scale = la.quantizeInto(&qa, cols[j * patch_len ..][0..patch_len]);
+                    const a_scale = la.quantizeInto(f64, &qa, cols[j * patch_len ..][0..patch_len]);
                     for (0..cout_s) |o| {
                         const wrow = w[o * patch_len ..][0..patch_len];
                         const bias = if (bias_len == 1) b[0] else b[o];
@@ -298,6 +298,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                 const bias = if (bias_len == 1) b[0] else b[o];
                 for (0..spatial_out) |j| {
                     dst[o * spatial_out + j] = la.dot(
+                        f64,
                         patch_len,
                         CF,
                         cols[j * patch_len ..][0..patch_len],
