@@ -569,7 +569,9 @@ Three things stand between here and W8A8, and none of them is a codec:
    rounded into it at the dot and the result returns as f64. Narrowing the
    workspace itself — every node's slot, every elementwise op, one conversion at
    the ports — is the step that would make `compute` a throughput win on a target
-   without a widening multiply, and it is not done.
+   without a widening multiply. **Design accepted 2026-12-15; see
+   [`runtime-narrow-vm.md`](./runtime-narrow-vm.md).** Until it lands, this
+   limitation stands.
 3. **Every elementwise op is involved**, not just the contraction operands:
    `add`, `mul`, `softmax`, `tanh`/`sigmoid`, the KF/MPC paths. Meanwhile `inv`,
    `cholesky` and `.solve_qp` must stay f64, so the graph splits into quantized
@@ -610,10 +612,15 @@ Still deferred, deliberately:
 4. **int8 on recurrent cells — landed, measured, not adopted.** `Cells(CW, CR)` closed
    the gap, and the measurement closed the case: 6.7e-2 storage and 9.9e-2 interior
    against f16's 4.7e-4, with per-row scales recovering only to 4.0e-2.
-5. **A narrow workspace** — the one change that turns `compute` into a throughput
-   win on a target without a widening multiply. Every node's slot, the elementwise
-   ops and the port conversion move to f32 together; `linalg.Act` already gives the
-   contractions the right type, so the work is the VM's buffer, not the kernels.
+5. **A narrow workspace** — *design accepted 2026-12-15, implementation staged; see
+   [`runtime-narrow-vm.md`](./runtime-narrow-vm.md).* The one change that turns
+   `compute` into a throughput win: it deletes the round-trip each contraction pays
+   (`castInto` down into a narrow scratch, MAC, `@floatCast` back to f64) by keeping
+   the value narrow across the whole graph and converting once at the C-ABI port.
+   Every non-island arm operates on the workspace element `W`; `inv`, `cholesky` and
+   `.solve_qp` stay f64 with explicit requantization boundaries. Note what it is not:
+   the workspace is `.bss`, so this buys RAM and cache, never `.so` bytes — those are
+   `weight_encoding`'s.
 6. **Block decoding** (`blk` is still refused) and **fp8** (Zig has no `f8`; a
    256-entry LUT would be the implementation).
 
