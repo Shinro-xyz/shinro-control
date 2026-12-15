@@ -531,9 +531,26 @@ declared/calibrated activation ranges are a later refinement on top of it.
 
 ## Out of scope for this tier
 
-The scenario TOML knob, the fidelity gate (interpret-unquantized vs
-interpret-lossy) and `[compile].fidelity_tol`, per-channel scale, block decoding
-(`blk` is still refused), fp8, and any Cake ABI change. The graph manifest's
+### Reaching it from a build
+
+`[compile]` in a scenario TOML now selects both knobs, so `make compile` produces a
+quantized artifact with no Python:
+
+```toml
+[compile]
+weight_encoding = "f16"   # f64 | f32 | f16 | bf16 | q8 | q8a | q8x8
+compute         = "f32"   # f64 | f32 | f16 | bf16 | i8
+oracle_tol      = 1e-6    # required whenever either knob narrows beyond f64
+```
+
+The tolerance is not optional, and that is the design: **oracle B compares the
+artifact against the unquantized interpreter**, so a narrowing knob makes the two
+disagree on purpose and the drift has to be stated rather than inherited from a tier
+default. Measured drift on real policies — f16 ~2e-4, bf16 ~2e-3, f32-compute ~2e-7,
+q8/q8a ~2e-2, q8x8 ~1e-1 — is quoted in the error message when `oracle_tol` is absent,
+so the failure teaches the number instead of just refusing.
+
+Out of scope for this tier: per-channel scale, block decoding The graph manifest's
 `float_type` field (`lower_zig.py`, `stamp.py`) stays `"f64"` on purpose: it
 describes the arithmetic, and the arithmetic is still f64 — the weight encoding is
 reported separately as `weight_encoding` / `nodes_quantized`.
@@ -572,15 +589,18 @@ The **runtime + emitter half is done** and needs no `tests/` permission any more
 
 Still deferred, deliberately:
 
-1. **The scenario TOML knob.** Nothing selects a non-default encoding from a
-   scenario yet; `weight_encoding` is a `lower_zig` argument. That is the plumbing
-   tier, and it is where `[compile].weight_encoding` belongs.
-2. **The fidelity gate.** `src/shinro/verification/` has gate A (interpret vs
-   numpy, tol 0.0) and oracle B (`.so` vs interpret, 1e-12) but **no
-   `fidelity.py`**, and both existing gates compare against the *dequantized*
-   graph — so accuracy loss is invisible to them. Only interpret-on-original-f64
-   vs interpret-on-dequantized catches a wrong scale, and that must land in the
-   same change as the first lossy scheme going out of the door, never after.
+1. ~~**The scenario TOML knob.**~~ **Done** — `[compile].weight_encoding` /
+   `[compile].compute` are validated against the emitter's own lists, and a
+   narrowing value requires `oracle_tol` (see "Reaching it from a build").
+2. **Rollout-level fidelity — the residual gap.** This doc previously claimed that
+   both gates compare against the dequantized graph and so cannot see accuracy loss.
+   **That was wrong, and measuring it disproved it**: the interpreter runs the
+   *original* f64 graph while the `.so` runs the quantized weights, so oracle B
+   reports the drift directly (f16 on the toy MLP: 8.3e-9 against a 1e-12 tier
+   default — it fails until the scenario states a tolerance). Gate B *is* the
+   fidelity gate. What is still missing is the closed-loop form of it: gate B feeds
+   20 random inputs, one tick each, so it bounds per-tick divergence but not
+   accumulated rollout error — which is the number the tables in this doc report.
 3. **Per-output-row scale — measured, and demoted.** The static noise table promised
    2-3.6× less reconstruction noise, but end to end it is 7.8e-2 → 7.3e-2 on the MLP
    (nothing), 6.6e-2 → 3.5e-2 on the cell, and *worse* on the outer gemms

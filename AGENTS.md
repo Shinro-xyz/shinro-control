@@ -75,7 +75,10 @@ joint space**.
   `scripts/gen_scenario.py` (zig-free: trace+compose+lower to an isolated
   path) then `scripts/build_scenario.py` (zig build + oracle + stamp + verify).
   The scenario TOML's `[compile]` section (`n_x`, `n_u`, `optimize`, `target`,
-  `solver_dir`) is the build spec; never clobbers `src/shinro/runtime/graph_data.zig`.
+  `solver_dir`, plus `weight_encoding` / `compute`) is the build spec; never
+  clobbers `src/shinro/runtime/graph_data.zig`. A narrowing `weight_encoding` or
+  `compute` also requires `oracle_tol`, because oracle B compares the artifact
+  against the **unquantized** interpreter — see `docs/runtime-quant-codec.md`.
 - `make measure-kernels` — the kernel **size metric** (`shinro/codegen/measure.py`
   plus a thin `scripts/` shim): the C-ABI host buffers, the VM's internal stack
   buffer (`buf: [buf_len]f64`), and — with `BUILD=1` — the compiled artifact
