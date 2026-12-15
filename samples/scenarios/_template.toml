@@ -47,6 +47,12 @@ optimize = "debug"        # "debug" | "release" (release → -Doptimize=ReleaseF
 # solver = "emosqp"             # MPC/QP only: bake the QP solver on demand (mutually exclusive with solver_dir)
 # solver_dir = "src/shinro/runtime/codegen/emosqp"  # MPC/QP only: reuse a pre-baked solver dir (mutually exclusive with solver)
 # oracle_tol = 1e-3             # override the numeric oracle tolerance (QP graphs default 1e-3)
+# weight_encoding = "f16"      # how weights are stored: f64 | f32 (default) | f16 | bf16 | q8 | q8a | q8x8
+# compute = "f64"              # what the contractions multiply in: f64 (default) | f32 | f16 | bf16 | i8
+#   A narrowing weight_encoding or compute REQUIRES oracle_tol: oracle B compares the
+#   artifact against the unquantized interpreter, so the drift you accept is stated
+#   rather than inherited. Measured: f16 ~2e-4, bf16 ~2e-3, f32-compute ~2e-7,
+#   q8/q8a ~2e-2, q8x8 ~1e-1. See docs/runtime-quant-codec.md.
 artifact_name = "libbase"    # REQUIRED — deployed artifact stem: lib/<name>.so
 # out = "build/myrobot/release-aarch64"  # explicit output dir (default: build/<scenario-stem>/<optimize>-<target>)
 

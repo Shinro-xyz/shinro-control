@@ -39,6 +39,7 @@ from pathlib import Path
 import numpy as np
 
 from shinro.codegen import lower_zig
+from shinro.codegen.lower_zig import COMPUTE_DOMAINS, WEIGHT_ENCODINGS
 from shinro.scenarios.bake import SOLVERS
 from shinro.scenarios.recipes import available_graphs, build_recipe, tool_versions, type_from_component_config
 from shinro.utils.config_resolver import resolve_config_path
@@ -47,7 +48,10 @@ EXIT_OK = 0
 EXIT_UNTRACEABLE = 1
 EXIT_USAGE = 2
 
-_COMPILE_KEYS = {"n_x", "n_u", "optimize", "target", "solver_dir", "oracle_tol", "artifact_name", "recipe", "out", "solver"}
+_COMPILE_KEYS = {
+    "n_x", "n_u", "optimize", "target", "solver_dir", "oracle_tol", "artifact_name",
+    "recipe", "out", "solver", "weight_encoding", "compute",
+}
 _ALLOWED_OPTIMIZE = {"debug", "release"}
 _DEFAULT_RECIPE = "closed_loop_tracking"
 _POLICY_RECIPE = "policy_only"
@@ -128,6 +132,36 @@ def _validate_compile(compile_cfg: dict | None, scenario_path: str) -> dict:
             raise ValueError(f"{scenario_path}: unknown [compile].solver '{solver}' (registered: {sorted(SOLVERS)})")
         if compile_cfg.get("solver_dir") is not None:
             raise ValueError(f"{scenario_path}: [compile].solver and [compile].solver_dir are mutually exclusive")
+    # The weight encoding and compute domain belong to the emitter, so they are
+    # validated against its lists rather than against a copy kept here — an
+    # encoding the scenario names but the emitter cannot bake would otherwise
+    # travel as far as the bake before failing.
+    weight_encoding = compile_cfg.get("weight_encoding")
+    if weight_encoding is not None and weight_encoding not in WEIGHT_ENCODINGS:
+        raise ValueError(
+            f"{scenario_path}: unknown [compile].weight_encoding {weight_encoding!r} "
+            f"(expected one of {', '.join(WEIGHT_ENCODINGS)})"
+        )
+    compute = compile_cfg.get("compute")
+    if compute is not None and compute not in COMPUTE_DOMAINS:
+        raise ValueError(
+            f"{scenario_path}: unknown [compile].compute {compute!r} "
+            f"(expected one of {', '.join(COMPUTE_DOMAINS)})"
+        )
+    # A narrowing knob makes the artifact disagree with the f64 interpreter on
+    # purpose, and oracle B compares the two — so the drift has to be stated
+    # rather than inherited from a tier default. This is the same rule as
+    # 'optimize' above: the build spec never substitutes a value that changes
+    # what the artifact means.
+    narrows = [k for k in ("weight_encoding", "compute") if compile_cfg.get(k) not in (None, "f64")]
+    if narrows and "oracle_tol" not in compile_cfg:
+        raise ValueError(
+            f"{scenario_path}: [compile].{narrows[0]} narrows the arithmetic, so "
+            f"'oracle_tol' is required — oracle B compares the artifact against the "
+            f"unquantized interpreter and the drift is yours to accept. Measured on "
+            f"real policies: f16 ~2e-4, bf16 ~2e-3, f32-compute ~2e-7, q8/q8a ~2e-2, "
+            f"q8x8 ~1e-1. Set [compile].oracle_tol to the drift you accept."
+        )
     return {
         "n_x": int(compile_cfg["n_x"]) if "n_x" in compile_cfg else None,
         "n_u": int(compile_cfg["n_u"]) if "n_u" in compile_cfg else None,
@@ -147,6 +181,11 @@ def _validate_compile(compile_cfg: dict | None, scenario_path: str) -> dict:
         # Optional solver name: bake the QP solver on demand (into <out>/emosqp)
         # rather than consuming a pre-baked solver_dir.
         "solver": solver,
+        # How the weights are stored, and what type the contractions multiply in.
+        # Absent means the emitter's own defaults (.f32 storage, .f64 compute),
+        # which is byte-identical to the kernel that shipped before either knob.
+        "weight_encoding": weight_encoding,
+        "compute": compute,
     }
 
 
@@ -253,10 +292,15 @@ def gen_scenario(scenario_path: str, out_dir: str) -> tuple:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     graph_path = out / "graph_data.zig"
+    compile_spec = spec["compile"]
+    encoding_kwargs = {
+        k: compile_spec[k] for k in ("weight_encoding", "compute") if compile_spec.get(k) is not None
+    }
     lower_zig(
         cg,
         str(graph_path),
         provenance=_provenance(scenario_path, spec, model_path=spec.get("policy_model_path")),
+        **encoding_kwargs,
     )
     return cg, graph_path
 

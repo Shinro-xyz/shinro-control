@@ -817,9 +817,14 @@ def _remove_stale(directory: str, name: str) -> None:
 # the activation into that domain and accumulate one notch wider (always `f32`);
 # `i8` is the integer interior. A domain narrower than the storage is allowed on
 # purpose — it is a compute policy, not a packing step.
-_COMPUTE_DOMAINS = ("f64", "f32", "f16", "bf16", "i8")
+COMPUTE_DOMAINS = ("f64", "f32", "f16", "bf16", "i8")
 
-_WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
+WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
+
+# Module-private aliases: the knobs are validated here and by the scenario spec,
+# and two hand-maintained lists would drift silently.
+_COMPUTE_DOMAINS = COMPUTE_DOMAINS
+_WEIGHT_ENCODINGS = WEIGHT_ENCODINGS
 
 # f16 is IEEE binary16: max finite 65504, and the smallest normal is 6.1e-5.
 # Anything outside the finite range is refused rather than allowed to become inf,
