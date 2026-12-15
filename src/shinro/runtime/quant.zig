@@ -55,6 +55,17 @@ pub const QSpec = struct {
     /// The zero point, in *quantized* units: the `q` that represents 0.0.
     /// Must be integral and in the element's range. Ignored unless `affine`.
     zero: f64 = 0.0,
+    /// One scale **per output channel** instead of one per tensor. The scale
+    /// stops being a comptime constant and becomes a runtime slice the caller
+    /// supplies, because a per-channel tensor has as many scales as it has rows
+    /// and they are data (they ride the weight blob). [`scale`] must stay `1.0`:
+    /// the caller applies `scales[ch]` to the contraction result, which is the
+    /// same multiply `finish` would have done with one shared constant.
+    ///
+    /// This is what makes int8 viable on a conv net: one wide-dynamic-range
+    /// filter no longer sets the step for every other filter in the tensor,
+    /// which is exactly what a per-tensor scale costs on ResNet/MobileNet.
+    per_channel: bool = false,
 };
 
 /// `Quant(spec)` — the weight-encoding type the kernels are generic over.
@@ -118,6 +129,25 @@ pub fn Quant(comptime q: QSpec) type {
                 @compileError("quant: affine int8 activations (an activation zero " ++
                     "point) are not implemented — leave .act = .f64 on an affine codec");
         }
+        if (q.per_channel) {
+            // The per-channel scale is runtime data, so the comptime field must not
+            // also claim a value: two scales for one contraction is a silently
+            // doubled or halved result, not a compile error at the call site.
+            if (q.scale != 1.0)
+                @compileError("quant: a per-channel codec applies its scales from the " ++
+                    "weight blob — leave .scale = 1.0");
+            if (q.elem != .i8)
+                @compileError("quant: per-channel scales are implemented for int8 " ++
+                    "storage only");
+            if (!q.scaled)
+                @compileError("quant: a per-channel codec must be scaled");
+            if (q.affine)
+                @compileError("quant: affine per-channel scales are not implemented");
+            if (q.act == .i8)
+                @compileError("quant: the int8 interior requantizes with one scale per " ++
+                    "tensor; per-channel is implemented on the f64/narrow activation " +
+                    "path only");
+        }
     }
     return struct {
         /// Storage element — what the blob is typed as.
@@ -126,6 +156,7 @@ pub fn Quant(comptime q: QSpec) type {
         pub const A = accType(q.acc);
         pub const scaled = q.scaled;
         pub const scale = q.scale;
+        pub const per_channel = q.per_channel;
         pub const affine = q.affine;
         pub const zero = q.zero;
         /// `.i8`: the contraction interior runs in integers (see `QSpec.act`).
@@ -227,6 +258,10 @@ pub fn Act(comptime C: type, comptime a: Elem) type {
         },
         .scaled = k.spec.scaled,
         .scale = k.spec.scale,
+        // Carried, not dropped: a per-channel codec has `scale = 1.0`, so losing
+        // this flag would rebuild it as a per-tensor codec with a unit step and
+        // the contraction would come out dequantized, with no error anywhere.
+        .per_channel = k.spec.per_channel,
         .affine = k.spec.affine,
         .zero = k.spec.zero,
         .act = a,
@@ -254,6 +289,10 @@ pub fn withAct(comptime C: type, comptime a: Elem) type {
         },
         .scaled = k.spec.scaled,
         .scale = k.spec.scale,
+        // Carried, not dropped: a per-channel codec has `scale = 1.0`, so losing
+        // this flag would rebuild it as a per-tensor codec with a unit step and
+        // the contraction would come out dequantized, with no error anywhere.
+        .per_channel = k.spec.per_channel,
         .affine = k.spec.affine,
         .zero = k.spec.zero,
         .act = a,
@@ -305,6 +344,19 @@ pub fn Q8A(comptime scale: f64, comptime zero: f64) type {
 pub fn Q8x8(comptime scale: f64) type {
     return Quant(.{ .elem = .i8, .scaled = true, .scale = scale, .act = .i8 });
 }
+
+/// Symmetric int8 with **one scale per output channel**.
+///
+/// The step is `max|w[ch]|/127` for a single filter instead of the tensor peak,
+/// so a loud channel no longer coarsens every quiet one — the failure mode that
+/// makes per-tensor int8 unusable on a conv net. The scales are not comptime:
+/// they ride the weight blob and the kernel reads them as an `align(1)` f64
+/// slice, so `.scale` stays 1.0 and the caller multiplies the contraction
+/// result by `scales[ch]`.
+///
+/// Costs `4 * cout` bytes of blob over [`Q8`] and one multiply per output
+/// element — the multiply `finish` already did, moved out one level.
+pub const Q8C = Quant(.{ .elem = .i8, .scaled = true, .per_channel = true });
 
 /// Affine uint8: `w = scale * (q - zero)`, `q ∈ [0, 255]`. The asymmetric form
 /// activations use (`scale = (max-min)/255`, `zero = round(-min/scale)`); a

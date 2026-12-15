@@ -795,7 +795,7 @@ test "act: matvec and gemm hoist the rounding and agree with dot" {
     const n = 3;
     var g: [n]f64 = undefined;
     var ones = [_]f64{1.0};
-    la.gemmInto(f64, &g, 1, k, n, 1.0, 0.0, true, C, &v, &a, &ones, 1);
+    la.gemmInto(f64, &g, 1, k, n, 1.0, 0.0, true, C, &v, &a, &ones, 1, &[_]f64{});
     for (0..n) |j| {
         try std.testing.expectEqual(la.dot(f64, k, C, &v, a[j * k ..][0..k]), g[j]);
     }

@@ -336,3 +336,43 @@ test "2d: stride and dilation act per axis" {
     // taps at (p, p+2): 1+30, 2+40, 3+50
     try std.testing.expectEqual([_]f64{ 31, 42, 53 }, dilated.apply(f64, f64, &x, &w, &b, 1, &cols));
 }
+
+test "per-channel int8 keeps a quiet filter the per-tensor step erases" {
+    // The regression guard for `weight_encoding = q8c`. Two filters 1024x apart
+    // in magnitude, both stored as the same codes (all 127), so the *only*
+    // difference between the two encodings is which step is applied:
+    //
+    //   per-tensor : one step for the tensor (the loud filter's), so the quiet
+    //                filter's codes are rint(0.124 / 1.0) = 0 — it vanishes;
+    //   per-channel: each filter keeps its own step, so both are exact.
+    //
+    // Power-of-two steps and integer inputs make every product dyadic, so the
+    // per-channel result must match the f64 convolution *exactly*; anything else
+    // is a real defect rather than an error bar.
+    const linalg = conv.linalg;
+    const w2 = conv.Conv1d(.{ .channel_in = 1, .kernel = 2, .channel_out = 2, .l_in = 5 });
+    const x = [_]f64{ 1, 2, 3, 4, 5 };
+    const quiet: f64 = 1.0 / 1024.0; // 127 codes -> 0.124
+    const loud: f64 = 1.0; //            127 codes -> 127
+    var cols: [w2.cols_len]f64 = undefined;
+    const b = [_]f64{0.0};
+
+    // Reference: the same weights as f64, no codec in the way.
+    const w_f64 = [_]f64{ 127.0 * quiet, 127.0 * quiet, 127.0 * loud, 127.0 * loud };
+    var ref: [2 * w2.spatial_out]f64 = undefined;
+    w2.forwardInto(f64, linalg.F64, &x, &w_f64, &b, 1, &cols, &ref, &[_]f64{});
+
+    // Per-channel: identical codes, one step per filter.
+    const codes = [_]i8{ 127, 127, 127, 127 };
+    const scales = [_]f64{ quiet, loud };
+    var got: [2 * w2.spatial_out]f64 = undefined;
+    w2.forwardInto(f64, linalg.Q8C, &x, &codes, &b, 1, &cols, &got, &scales);
+    try std.testing.expectEqualSlices(f64, &ref, &got);
+
+    // Per-tensor: the loud step applied to both, which is what the codes would
+    // have been — the quiet filter is gone, and that is the whole loss.
+    const flat = [_]i8{ 0, 0, 127, 127 };
+    var lost: [2 * w2.spatial_out]f64 = undefined;
+    w2.forwardInto(f64, linalg.Q8(1.0), &x, &flat, &b, 1, &cols, &lost, &[_]f64{});
+    try std.testing.expectEqualSlices(f64, &[_]f64{ 0, 0, 0, 0 }, lost[0..4]);
+}

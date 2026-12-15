@@ -181,7 +181,8 @@ pub fn build(b: *std.Build) void {
 
     // conv.zig unit tests: geometry derivation, the im2col window layout
     // (position-major, zero-padded) and the gemm seam (bias, channel-major
-    // copy-out, per-group independence, f32 weight widening).
+    // copy-out, per-group independence, f32 weight widening). Codecs are reached
+    // through `conv.linalg`, so `linalg` stays a single module root.
     const conv_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/conv.zig"),
         .target = target,

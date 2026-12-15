@@ -50,7 +50,8 @@ consequence of a hard constraint, not a preference: `tests/linalg.zig` calls
 new trailing argument would break call sites that cannot be edited here. In
 exchange a distinct scale value instantiates a distinct kernel — cheap, because
 a graph's weights are few and its shapes already differ. The per-channel rung
-moves the scale to a runtime slice and removes the duplication.
+moves the scale to a runtime slice and removes the duplication — it is
+implemented as `q8c` (see *Per-channel scale* below).
 
 `codecOf(C)` normalises the comptime weight-type argument, so a **bare float
 type remains valid** and every historical call site keeps working:
@@ -550,10 +551,42 @@ default. Measured drift on real policies — f16 ~2e-4, bf16 ~2e-3, f32-compute 
 q8/q8a ~2e-2, q8x8 ~1e-1 — is quoted in the error message when `oracle_tol` is absent,
 so the failure teaches the number instead of just refusing.
 
-Out of scope for this tier: per-channel scale, block decoding The graph manifest's
+Out of scope for this tier: block decoding The graph manifest's
 `float_type` field (`lower_zig.py`, `stamp.py`) stays `"f64"` on purpose: it
 describes the arithmetic, and the arithmetic is still f64 — the weight encoding is
 reported separately as `weight_encoding` / `nodes_quantized`.
+
+### Per-channel scale (`q8c`)
+
+One step per output channel instead of one per tensor. This is what makes int8
+usable on a conv net: a single loud filter no longer sets the step for every quiet
+one. ResNet-18's first conv has a **42 000× spread** in per-filter `max|w|`, so a
+per-tensor step quantizes most filters to near-zero — measured drift against the
+f64 interpreter goes from **1.074 to 0.354** (20.6% → 6.8% relative) on a real,
+trained export, and from 3.051 to 1.889 on MobileNetV2. A controlled cell shows
+the mechanism exactly: two filters 1024× apart, both stored as all-127 codes,
+where the per-tensor step erases the quiet filter (drift 3.2e-1) and the
+per-channel step reproduces the f64 convolution **exactly** (1.4e-14).
+
+The steps are not comptime: they ride the weight blob. `q8c` is a fourth reading
+of the `cst_q8` blob, and its `4 * cout` bytes of little-endian f64 are appended
+after the `rows * cols` codes, so the graph schema does not grow a table. The VM
+reads that tail as an `align(1)` f64 slice (`chanScalesAt`): byte storage carries
+no alignment promise, so it must not be cast to `*align(8)`.
+
+Because the scale is now data, `Quant.spec.scale` stays `1.0` on a per-channel
+codec and the **caller** multiplies the contraction result by `scales[ch]` — the
+multiply `finish` makes with a shared constant. `conv.forwardInto` and
+`gemmInto` take the slice; a codec that is per-channel and does *not* receive one
+is a named compile error, never a silently unscaled contraction. `Act`/`withAct`
+carry `per_channel` through, since dropping it would rebuild the codec as
+per-tensor with a unit step.
+
+Refused by name: `q8c` with `compute = i8` (the integer interior requantizes with
+one scale per tensor), with affine, and on a recurrent cell (its `Cells` codec has
+no scale channel). `q8c` **does** compose with a narrow workspace — the scales
+are applied after `dotNarrow` has run, so they are orthogonal to the activation
+domain.
 
 ### Why quantized *activations* are not one more codec
 

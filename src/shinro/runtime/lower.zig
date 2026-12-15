@@ -329,10 +329,11 @@ pub fn Vm(comptime Ctx: type) type {
         /// below compares blob classes: reading the wrong *blob* is the hazard (a
         /// plausible-garbage result), while choosing an interior is not.
         fn blobOf(t: g.QTag) g.QTag {
-            // `q8`, `q8a` and `q8x8` are three readings of ONE stored blob (i8
-            // codes + a scale, plus a zero point for affine), so the
-            // `cst_q8` op covers all three and the invariant compares classes.
-            return if (t == .q8x8 or t == .q8a) .q8 else t;
+            // `q8`, `q8a`, `q8x8` and `q8c` are four readings of ONE stored blob (i8
+            // codes, plus a scale, a zero point for affine, or a per-channel scale
+            // tail for `q8c`), so the `cst_q8` op covers all four and the invariant
+            // compares classes.
+            return if (t == .q8x8 or t == .q8a or t == .q8c) .q8 else t;
         }
 
         fn tagOfOp(op: g.Op) g.QTag {
@@ -827,7 +828,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // of its source node: `codecAt` turns the baked tag into the
                     // kernel's codec type and `weightsAt` reads the blob that tag
                     // chose. One arm, one kernel per encoding present in the graph.
-                    la.gemmInto(W, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi), c, clen);
+                    la.gemmInto(W, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi), c, clen, chanScalesAt(wi, g.nodes[wi].rows));
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
                 // conv.Conv2d (im2col → the channel-major contraction), with
@@ -867,6 +868,7 @@ pub fn Vm(comptime Ctx: type) type {
                         b_n.rows * b_n.cols,
                         conv_scratch[0..C.cols_len],
                         out,
+                        chanScalesAt(wi, g.nodes[wi].rows),
                     );
                 },
                 // .pool — max/average pooling: one window reduction per output
@@ -1221,6 +1223,9 @@ pub fn Vm(comptime Ctx: type) type {
                 // and requantizes once. Same blob and scale as `.q8`.
                 .q8a => la.Q8A(comptime g.scale_of[wi], comptime g.zero_of[wi]),
                 .q8x8 => la.Q8x8(comptime g.scale_of[wi]),
+                // Per-output-channel int8: one scale per row instead of one per
+                // tensor, supplied by `chanScalesAt` from the blob's tail.
+                .q8c => la.Q8C,
             };
             // `.f64` returns `base` unchanged, so a graph that keeps the default
             // compiles to exactly the kernel it did before this knob existed.
@@ -1255,6 +1260,24 @@ pub fn Vm(comptime Ctx: type) type {
             if (comptime g.qtag[wi] == .f16) return g.const_blob_f16[n.aux..][0..len];
             if (comptime g.qtag[wi] == .bf16) return g.const_blob_bf16[n.aux..][0..len];
             return g.const_blob_q8[n.aux..][0..len];
+        }
+
+        /// The per-output-channel dequantization scales of a `.q8c` weight.
+        ///
+        /// They are appended to the weight blob **after** its `rows * cols` codes,
+        /// so a per-channel tensor stays one blob and the graph schema does not
+        /// grow a table: the codes keep the slot they always had and the scales are
+        /// the tail. `cout` is the length of axis 0, which the emitter guarantees is
+        /// the output-channel axis (it refuses a layout where it is not).
+        ///
+        /// Read as an `align(1)` f64 slice on purpose: the blob is a byte array
+        /// with no alignment guarantee, and a `*align(8)` cast over it is a promise
+        /// the data cannot keep.
+        fn chanScalesAt(comptime wi: usize, comptime cout: usize) []align(1) const f64 {
+            if (comptime g.qtag[wi] != .q8c) return &[_]f64{};
+            const n = g.nodes[wi];
+            const p: [*]align(1) const f64 = @ptrCast(&g.const_blob_q8[n.aux + n.rows * n.cols]);
+            return p[0..cout];
         }
 
         fn node_input_at(nodes: []const g.Node, idx: usize, buf: *[g.buf_len]W) []align(1) const W {
