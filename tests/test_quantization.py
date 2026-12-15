@@ -14,9 +14,15 @@ at comptime, and the arithmetic at the ports stays f64. Four levels pin that:
 4. **Compiled fidelity** — when ``zig`` is on PATH, the built ``.so`` stays
    inside the *analytic* error bound of the f64 graph it came from, one case per
    encoding, and the integer interior reproduces its reference bit for bit.
-   This is the check the two existing gates cannot make: gate A and oracle B
-   both compare against the dequantized graph, so a wrong scale is invisible to
-   them (the fidelity gate is listed as deferred in the codec doc).
+   Oracle B reports this drift as well — it runs the .so against the interpreter
+   on the original f64 graph, so a lossy encoding fails its 1e-12 tier default
+   loudly (f16 on the toy policy reads 8.264e-09) — but a fixed 1e-12 only says
+   the artifact moved, never whether the move is the right size. What these
+   tests add: the drift checked against a bound *derived* from the encoder's
+   rounding rule, proof the error actually moved (the encoding reached the
+   artifact, not silently skipped), and a bit-exact integer reference. Note
+   both this class and oracle B are per-tick; accumulated rollout divergence is
+   still covered only by the accuracy tables in the codec doc.
 
 All bounds below are derived from the encoder's own rounding rule, not tuned
 against measured output: a weight error of at most half a step per element
@@ -815,8 +821,14 @@ _SO_CASES = [
 
 
 class TestCompiledFidelity:
-    """The built .so vs the f64 graph it came from — the fidelity gate the two
-    existing gates cannot make (both compare against the dequantized graph)."""
+    """The built .so vs the f64 graph it came from — per-encoding drift checked
+    against a bound derived from the encoder's rounding rule.
+
+    Oracle B sees this drift too (it compares the .so against the interpreter on
+    the original f64 graph and fails at 1e-12), but its fixed tolerance only
+    reports that the artifact moved: it cannot say whether 8e-9 is the right
+    magnitude for f16 or a mis-encoded scale. The bounds here are derived from
+    the rounding rule, not tuned against measured output."""
 
     @pytest.mark.parametrize(
         "encoding,compute",
