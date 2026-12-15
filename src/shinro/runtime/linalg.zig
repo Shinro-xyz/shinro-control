@@ -80,6 +80,10 @@ pub const Q8 = quant.Q8;
 pub const Q8A = quant.Q8A;
 pub const Q8x8 = quant.Q8x8;
 pub const U8A = quant.U8A;
+// The two primitives conv.zig needs to hoist a patch's quantization out of the
+// per-channel loop; exported for the same single-import reason as the codecs.
+pub const quantizeInto = quant.quantizeInto;
+pub const dotInt = quant.dotInt;
 
 // ─── weight storage encodings (quantization) ─────────────────────────────
 //
