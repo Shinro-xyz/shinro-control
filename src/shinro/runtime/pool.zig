@@ -165,7 +165,7 @@ pub fn Pool2d(comptime cfg: Pool2dConfig) type {
         /// value. An average whose divisor is zero (only reachable when the pad
         /// exceeds the window, which the fit gate does not forbid) contributes
         /// nothing rather than a NaN.
-        fn reduce(x: []align(1) const f64, plane: usize, y0: isize, x0: isize) f64 {
+        fn reduce(comptime T: type, x: []align(1) const T, plane: usize, y0: isize, x0: isize) f64 {
             const h_in_i: isize = @intCast(h_in);
             const w_in_i: isize = @intCast(w_in);
             const pad_h_i: isize = @intCast(pad[0]);
@@ -188,7 +188,7 @@ pub fn Pool2d(comptime cfg: Pool2dConfig) type {
                         if (ix >= -pad_w_i and ix < w_in_i + pad_w_i) cols_in_pad += 1;
                     }
                     if (!in_image or ix < 0 or ix >= w_in_i) continue;
-                    const v = x[plane + @as(usize, @intCast(iy)) * w_in + @as(usize, @intCast(ix))];
+                    const v: f64 = x[plane + @as(usize, @intCast(iy)) * w_in + @as(usize, @intCast(ix))];
                     if (average) acc += v else acc = @max(acc, v);
                 }
             }
@@ -204,14 +204,14 @@ pub fn Pool2d(comptime cfg: Pool2dConfig) type {
         /// `out.len` must be `out_len`; the caller pins that at comptime (see
         /// `PoolType` in lower.zig), because a slice carries no length to check
         /// against a comptime constant.
-        pub fn forward(x: []align(1) const f64, out: []f64) void {
+        pub fn forward(comptime T: type, x: []align(1) const T, out: []T) void {
             for (0..channel_in) |c| {
                 const plane = c * spatial_in;
                 for (0..h_out) |py| {
                     const y0 = @as(isize, @intCast(py * stride[0])) - @as(isize, @intCast(pad[0]));
                     for (0..w_out) |px| {
                         const x0 = @as(isize, @intCast(px * stride[1])) - @as(isize, @intCast(pad[1]));
-                        out[c * spatial_out + py * w_out + px] = reduce(x, plane, y0, x0);
+                        out[c * spatial_out + py * w_out + px] = @floatCast(reduce(T, x, plane, y0, x0));
                     }
                 }
             }
