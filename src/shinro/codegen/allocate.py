@@ -51,8 +51,10 @@ from dataclasses import dataclass
 
 from shinro.codegen.tracing import Graph
 
-#: The VM and every C-ABI buffer are f64, so slot sizes are element counts and
-#: byte figures are counts times this.
+#: The VM's working buffer is f64 by default, so slot sizes are element counts
+#: and byte figures are counts times this. A narrow workspace passes its own
+#: element width to :func:`compute_live_intervals` instead of changing this
+#: default, so a caller that does not ask for one keeps f64 figures.
 FLOAT_BYTES = 8
 
 #: Ops that own no workspace slot: a ``const`` node's data is baked into
@@ -73,17 +75,20 @@ class LiveIntervals:
         max_live_elements: The widest live cross-section in f64 elements, i.e.
             ``max_k sum(size_i for i live at k)``. This is the lower bound any
             allocator is measured against.
+        float_bytes: Bytes per workspace element, so ``max_live_bytes`` reports
+            the buffer's real width. Defaults to f64.
     """
 
     sizes: tuple[int, ...]
     has_slot: tuple[bool, ...]
     last_use: tuple[int, ...]
     max_live_elements: int
+    float_bytes: int = FLOAT_BYTES
 
     @property
     def max_live_bytes(self) -> int:
-        """The lower bound in bytes (f64 elements x :data:`FLOAT_BYTES`)."""
-        return self.max_live_elements * FLOAT_BYTES
+        """The lower bound in bytes (elements x the workspace element width)."""
+        return self.max_live_elements * self.float_bytes
 
 
 def _element_count(shape: tuple[int, ...]) -> int:
@@ -93,7 +98,7 @@ def _element_count(shape: tuple[int, ...]) -> int:
     return math.prod(int(d) for d in shape)
 
 
-def compute_live_intervals(g: Graph) -> LiveIntervals:
+def compute_live_intervals(g: Graph, float_bytes: int = FLOAT_BYTES) -> LiveIntervals:
     """Compute ``last_use`` and the live-bytes lower bound from a graph.
 
     The graph must be in topological order (every input id strictly smaller
@@ -105,6 +110,8 @@ def compute_live_intervals(g: Graph) -> LiveIntervals:
     Args:
         g: The composed graph to analyse (already constant-folded and
             dead-code-eliminated — dead nodes would otherwise hold slots).
+        float_bytes: Bytes per workspace element, carried into the
+            ``max_live_bytes`` figure. The default reports f64.
 
     Returns:
         The :class:`LiveIntervals` for the graph.
@@ -165,6 +172,7 @@ def compute_live_intervals(g: Graph) -> LiveIntervals:
         has_slot=tuple(has_slot),
         last_use=tuple(last_use),
         max_live_elements=peak,
+        float_bytes=float_bytes,
     )
 
 

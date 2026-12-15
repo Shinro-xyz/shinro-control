@@ -593,5 +593,7 @@
     }
   ],
   "weight_encoding": "f32",
+  "workspace": "f64",
+  "workspace_element_bytes": 8,
   "workspace_reuse_ratio": 1.0
 }

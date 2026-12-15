@@ -342,6 +342,29 @@ fn graphHasSolveQp(b: *std.Build, graph_path: []const u8) bool {
     return std.mem.startsWith(u8, after, "true");
 }
 
+/// The workspace element the graph was lowered to, parsed from the emitted
+/// `pub const ws: Ws = .f32;`.
+///
+/// The build manifest reports it as `float_type` (and `workspace`) because that
+/// is the arithmetic the artifact actually runs — a narrow workspace is not f64
+/// arithmetic with narrow storage. A graph emitted by an older `lower_zig` has no
+/// `ws` declaration and is reported as f64, which is what such a graph is.
+///
+/// Only the three legal tags are returned: a bogus value would put a wrong type
+/// into the deployment record, which is the one field a verifier trusts.
+fn graphWorkspace(b: *std.Build, graph_path: []const u8) []const u8 {
+    const text = readFile(b, resolvePath(b, graph_path));
+    const marker = "pub const ws: Ws = .";
+    const pos = std.mem.indexOf(u8, text, marker) orelse return "f64";
+    const rest = text[pos + marker.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, ';') orelse return "f64";
+    const tag = std.mem.trim(u8, rest[0..end], " \t\r\n");
+    for ([_][]const u8{ "f64", "f32", "f16" }) |ok| {
+        if (std.mem.eql(u8, tag, ok)) return ok;
+    }
+    return "f64";
+}
+
 /// Lowercase hex sha256 of a file's bytes ("" if unreadable).
 fn sha256Hex(b: *std.Build, path: []const u8) []const u8 {
     const bytes = readFile(b, path);
@@ -451,6 +474,7 @@ fn writeManifest(
     const zig_version = @import("builtin").zig_version_string;
 
     const graph_sha = sha256Hex(b, resolvePath(b, graph_path));
+    const ws_name = graphWorkspace(b, graph_path);
     const solver_dir_text = jsonOptionalString(b, solver_dir);
     const solver_sha_text = if (solver_dir) |dir| blk: {
         const ws = std.fs.path.join(b.allocator, &.{ resolvePath(b, dir), "workspace.c" }) catch @panic("OOM");
@@ -472,7 +496,8 @@ fn writeManifest(
             "  \"stripped\": {s},\n" ++
             "  \"zig_version\": \"{s}\",\n" ++
             "  \"libc\": true,\n" ++
-            "  \"float_type\": \"f64\",\n" ++
+            "  \"float_type\": \"{s}\",\n" ++
+            "  \"workspace\": \"{s}\",\n" ++
             "  \"provenance\": {{\n" ++
             "    \"graph_path\": \"{s}\",\n" ++
             "    \"solver_dir\": {s},\n" ++
@@ -487,6 +512,8 @@ fn writeManifest(
             jsonEscape(b, optimize_name),
             if (optimize == .Debug) "false" else "true",
             jsonEscape(b, zig_version),
+            jsonEscape(b, ws_name),
+            jsonEscape(b, ws_name),
             jsonEscape(b, graph_path),
             solver_dir_text,
             graph_sha,

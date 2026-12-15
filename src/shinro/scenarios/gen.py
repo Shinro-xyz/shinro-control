@@ -39,7 +39,7 @@ from pathlib import Path
 import numpy as np
 
 from shinro.codegen import lower_zig
-from shinro.codegen.lower_zig import COMPUTE_DOMAINS, WEIGHT_ENCODINGS
+from shinro.codegen.lower_zig import COMPUTE_DOMAINS, WEIGHT_ENCODINGS, WORKSPACE_ELEMS
 from shinro.scenarios.bake import SOLVERS
 from shinro.scenarios.recipes import available_graphs, build_recipe, tool_versions, type_from_component_config
 from shinro.utils.config_resolver import resolve_config_path
@@ -50,7 +50,7 @@ EXIT_USAGE = 2
 
 _COMPILE_KEYS = {
     "n_x", "n_u", "optimize", "target", "solver_dir", "oracle_tol", "artifact_name",
-    "recipe", "out", "solver", "weight_encoding", "compute",
+    "recipe", "out", "solver", "weight_encoding", "compute", "workspace",
 }
 _ALLOWED_OPTIMIZE = {"debug", "release"}
 _DEFAULT_RECIPE = "closed_loop_tracking"
@@ -148,19 +148,49 @@ def _validate_compile(compile_cfg: dict | None, scenario_path: str) -> dict:
             f"{scenario_path}: unknown [compile].compute {compute!r} "
             f"(expected one of {', '.join(COMPUTE_DOMAINS)})"
         )
+    # The workspace element is the activation type of every non-island op, so it is
+    # the knob that says what arithmetic the artifact actually runs. Validated
+    # against the emitter's list for the same reason as the other two: a value the
+    # emitter cannot bake should fail here, not at the bake.
+    workspace = compile_cfg.get("workspace")
+    if workspace is not None and workspace not in WORKSPACE_ELEMS:
+        raise ValueError(
+            f"{scenario_path}: unknown [compile].workspace {workspace!r} "
+            f"(expected one of {', '.join(WORKSPACE_ELEMS)}; 'bf16' is refused because "
+            f"Zig has no bf16 type and 'i8' because a per-tick activation scale "
+            f"cannot ride in a comptime type)"
+        )
+    # A narrow workspace forces the contraction to multiply in the same element:
+    # a contraction that rounds into another type and back pays exactly the
+    # round-trip the narrow buffer exists to remove. Refused as a pair, here,
+    # rather than overridden silently.
+    if workspace not in (None, "f64") and compute not in (None, workspace):
+        raise ValueError(
+            f"{scenario_path}: [compile].workspace = {workspace!r} forces "
+            f"compute = {workspace!r} (or no compute key, which inherits it) — "
+            f"got compute = {compute!r}. A contraction that rounds into {compute} "
+            f"and back to {workspace} pays the round-trip the narrow workspace "
+            f"exists to remove."
+        )
     # A narrowing knob makes the artifact disagree with the f64 interpreter on
     # purpose, and oracle B compares the two — so the drift has to be stated
     # rather than inherited from a tier default. This is the same rule as
     # 'optimize' above: the build spec never substitutes a value that changes
     # what the artifact means.
-    narrows = [k for k in ("weight_encoding", "compute") if compile_cfg.get(k) not in (None, "f64")]
+    narrows = [
+        k
+        for k in ("weight_encoding", "compute", "workspace")
+        if compile_cfg.get(k) not in (None, "f64")
+    ]
     if narrows and "oracle_tol" not in compile_cfg:
         raise ValueError(
             f"{scenario_path}: [compile].{narrows[0]} narrows the arithmetic, so "
             f"'oracle_tol' is required — oracle B compares the artifact against the "
             f"unquantized interpreter and the drift is yours to accept. Measured on "
             f"real policies: f16 ~2e-4, bf16 ~2e-3, f32-compute ~2e-7, q8/q8a ~2e-2, "
-            f"q8x8 ~1e-1. Set [compile].oracle_tol to the drift you accept."
+            f"q8x8 ~1e-1. A narrow 'workspace' rounds every elementwise op as well, so "
+            f"its drift compounds across the graph and can exceed all of the above. "
+            f"Set [compile].oracle_tol to the drift you accept."
         )
     return {
         "n_x": int(compile_cfg["n_x"]) if "n_x" in compile_cfg else None,
@@ -186,6 +216,9 @@ def _validate_compile(compile_cfg: dict | None, scenario_path: str) -> dict:
         # which is byte-identical to the kernel that shipped before either knob.
         "weight_encoding": weight_encoding,
         "compute": compute,
+        # The element type of the VM's working buffer. Absent means f64, the
+        # shipped kernel; a narrow value forces compute to match it (above).
+        "workspace": workspace,
     }
 
 
@@ -294,7 +327,9 @@ def gen_scenario(scenario_path: str, out_dir: str) -> tuple:
     graph_path = out / "graph_data.zig"
     compile_spec = spec["compile"]
     encoding_kwargs = {
-        k: compile_spec[k] for k in ("weight_encoding", "compute") if compile_spec.get(k) is not None
+        k: compile_spec[k]
+        for k in ("weight_encoding", "compute", "workspace")
+        if compile_spec.get(k) is not None
     }
     lower_zig(
         cg,
