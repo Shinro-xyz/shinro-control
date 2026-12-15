@@ -222,6 +222,33 @@ pub fn Act(comptime C: type, comptime a: Elem) type {
     });
 }
 
+/// [`Act`] without the `.f64` short-circuit: rebuild a codec with a different
+/// activation domain, *including* back to f64.
+///
+/// `Act(C, .f64)` answers `C` unchanged, which is what makes a graph that asks
+/// for no narrow compute compile to the kernels it always had — but it also
+/// means the helper cannot undo a narrowing. A kernel that decides an integer
+/// contraction is too short to amortize its prologue still has int8 *weights*,
+/// and has to contract them in f64. That is exactly this: `withAct(Q8x8(s), .f64)`
+/// is the f64-act codec over the same storage, scale and zero point — the
+/// encoding the graph would have had under `compute = "f64"`.
+pub fn withAct(comptime C: type, comptime a: Elem) type {
+    const k = codecOf(C);
+    if (k.act == a) return C;
+    return Quant(.{
+        .elem = k.spec.elem,
+        .acc = switch (a) {
+            .f32, .f16, .bf16 => .f32,
+            else => .f64,
+        },
+        .scaled = k.spec.scaled,
+        .scale = k.spec.scale,
+        .affine = k.spec.affine,
+        .zero = k.spec.zero,
+        .act = a,
+    });
+}
+
 fn elemType(comptime e: Elem) type {
     return switch (e) {
         .f64 => f64,
