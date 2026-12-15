@@ -765,10 +765,10 @@ pub fn Vm(comptime Ctx: type) type {
                         const r = la.min_all(W, src.rows * src.cols, s);
                         out[0] = r[0];
                     } else if (node.aux == 1) {
-                        const r = la.min_axis0(f64, src.rows, src.cols, s);
+                        const r = la.min_axis0(W, src.rows, src.cols, s);
                         for (0..node.rows * node.cols) |j| out[j] = r[j];
                     } else {
-                        const r = la.min_axis1(f64, src.rows, src.cols, s);
+                        const r = la.min_axis1(W, src.rows, src.cols, s);
                         for (0..node.rows * node.cols) |j| out[j] = r[j];
                     }
                 },
@@ -859,7 +859,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // `weightsAt` reads the blob that tag chose. node_input_at knows
                     // only .cst, so a narrow weight can never arrive by accident.
                     C.forwardInto(
-                        f64,
+                        W,
                         codecAt(wi),
                         x,
                         weightsAt(wi),
@@ -878,7 +878,7 @@ pub fn Vm(comptime Ctx: type) type {
                 .pool => {
                     const x = node_input(g.nodes[0..], node, &workspace);
                     const C = PoolType(g, node);
-                    C.forward(f64, x, out[0..C.out_len]);
+                    C.forward(W, x, out[0..C.out_len]);
                 },
                 // .lstm / .gru / .rnn — one fused recurrent step each
                 // (linalg.lstm_cell / gru_cell / rnn_cell). Operands are
@@ -910,7 +910,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.lstm_cell(
-                        f64,
+                        W,
                         H,
                         I,
                         la.Cells(codecAt(wi), codecAt(ri)),
@@ -940,7 +940,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.gru_cell(
-                        f64,
+                        W,
                         H,
                         I,
                         lbr,
@@ -968,7 +968,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.rnn_cell(
-                        f64,
+                        W,
                         H,
                         I,
                         la.Cells(codecAt(wi), codecAt(ri)),
@@ -1084,10 +1084,15 @@ pub fn Vm(comptime Ctx: type) type {
                     // C entry takes a default-aligned pointer. Staging it here, where
                     // n_vars is already comptime-known, keeps that requirement inside
                     // qp.zig's `[]const f64` signature: one n_vars copy per tick.
+                    //
+                    // An f64 island (D4), so a narrow workspace widens *both* ways;
+                    // see `.inv`. At W == f64 both branches are the slice/array itself.
                     const q_vec = node_input(g.nodes[0..], node, &workspace);
                     var q_local: [sm.n_vars]f64 = undefined;
-                    for (&q_local, q_vec) |*dst, v| dst.* = v;
-                    qp.solve_qp(&q_local, out);
+                    for (&q_local, q_vec) |*dst, v| dst.* = @floatCast(v);
+                    var u_local: [sm.n_vars]f64 = undefined;
+                    qp.solve_qp(&q_local, &u_local);
+                    for (out, u_local) |*dst, v| dst.* = @floatCast(v);
                 },
             }
         }
@@ -1151,7 +1156,7 @@ pub fn Vm(comptime Ctx: type) type {
                         .lt => if (av < bv) 1.0 else 0.0,
                         // numpy's power semantics (np.power); SMC raises the abs'd
                         // sliding variable to a fractional alpha, so no negative base.
-                        .pow => std.math.pow(f64, av, bv),
+                        .pow => la.powOf(W, av, bv),
                         // ONNX Mod: aux bit 0 selects C fmod (sign of the dividend,
                         // @rem) over Python % (sign of the divisor, @mod) — a comptime
                         // branch, since aux is known in the unrolled node loop.

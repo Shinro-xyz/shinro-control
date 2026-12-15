@@ -102,9 +102,15 @@ pub fn Quant(comptime q: QSpec) type {
         if (q.scaled and q.acc != .f64)
             @compileError("quant: a scaled (integer) codec applies its scale in f64 — " ++
                 "leave .acc = .f64 on it");
-        if (q.scaled and q.act != .f64 and q.act != .i8)
-            @compileError("quant: a scaled (integer) codec computes on f64 or i8 activations, " ++
-                "not " ++ @tagName(q.act) ++ " — the scale immediate is f64");
+        // A scaled codec may still narrow its *activation* domain: the scale is
+        // applied in the accumulator (f64), not in the activation element, so a
+        // narrow activation rounds the operand exactly as it does for a float
+        // codec and nothing about the scale is lost. This is what lets a
+        // quantized weight live in a narrow workspace, where the contraction has
+        // no f64 island to round into.
+        if (q.scaled and q.act == .u8)
+            @compileError("quant: .act must be f64, f32, f16, bf16 or i8 — u8 is a " ++
+                "storage tag with no widening multiply");
         if (q.act == .i8) {
             if (q.elem != .i8)
                 @compileError("quant: an int8 activation needs int8 weights");
@@ -210,7 +216,12 @@ pub fn Act(comptime C: type, comptime a: Elem) type {
     const k = codecOf(C);
     return Quant(.{
         .elem = k.spec.elem,
-        .acc = switch (a) {
+        // A scaled codec keeps its f64 accumulator whatever the activation
+        // domain: the scale immediate is f64 and applying it there costs one
+        // rounding for the whole contraction instead of one per element. A
+        // float codec has no scale to protect and accumulates one notch wider
+        // than its activation.
+        .acc = if (k.spec.scaled) .f64 else switch (a) {
             .f32, .f16, .bf16 => .f32,
             else => .f64,
         },
@@ -448,26 +459,54 @@ pub fn castInto(comptime T: type, comptime K: type, dst: []K.ActT, a: []align(1)
 }
 
 /// The contraction with a narrow activation: multiply in `.act`, sum in `.A`,
-/// and cast once at the boundary.
+/// and dequantize once for the whole row.
+///
+/// The dequantization matters when the weight codec is scaled: [`Quant.decode`]
+/// yields the raw *code* for an integer element, so the sum above is still in
+/// code units. The wide path finishes that with `K.finish` after `dotCore`; this
+/// function has to do the same, or a quantized weight silently contracts
+/// unscaled — which is why a narrow compute domain was refused on a scaled codec
+/// until this existed. For a float codec `decode` is already the true value and
+/// `finish` is the identity, so nothing changes there.
 ///
 /// Unlike the f64 path, a f32 accumulator makes the result depend on the
 /// summation order — that is the price of the wider lanes, and the reason the
 /// integer interior (exact) is the only one that stays bit-reproducible.
 pub fn dotNarrow(comptime len: usize, comptime K: type, qa: []align(1) const K.ActT, b: []align(1) const K.W) K.A {
-    if (len < SIMD_MIN_K or SIMD_VL <= 1) {
-        var s: K.A = 0.0;
-        for (0..len) |p| s += widenAct(K, qa[p]) * K.decode(b[p]);
-        return s;
-    }
-    var acc: @Vector(SIMD_VL, K.A) = @splat(0.0);
-    var p: usize = 0;
-    while (p + SIMD_VL <= len) : (p += SIMD_VL) {
-        const av = widenActVec(K, @as(@Vector(SIMD_VL, K.ActT), qa[p..][0..SIMD_VL].*));
-        const bv = K.decodeVec(b[p..][0..SIMD_VL].*);
-        acc = @mulAdd(@Vector(SIMD_VL, K.A), av, bv, acc);
-    }
-    var s: K.A = @reduce(.Add, acc);
-    while (p < len) : (p += 1) s += widenAct(K, qa[p]) * K.decode(b[p]);
-    return s;
+    const s = if (len < SIMD_MIN_K or SIMD_VL <= 1) blk: {
+        var acc: K.A = 0.0;
+        for (0..len) |p| acc += widenAct(K, qa[p]) * K.decode(b[p]);
+        break :blk acc;
+    } else blk: {
+        var acc: @Vector(SIMD_VL, K.A) = @splat(0.0);
+        var p: usize = 0;
+        while (p + SIMD_VL <= len) : (p += SIMD_VL) {
+            const av = widenActVec(K, @as(@Vector(SIMD_VL, K.ActT), qa[p..][0..SIMD_VL].*));
+            const bv = K.decodeVec(b[p..][0..SIMD_VL].*);
+            acc = @mulAdd(@Vector(SIMD_VL, K.A), av, bv, acc);
+        }
+        var tail: K.A = @reduce(.Add, acc);
+        while (p < len) : (p += 1) tail += widenAct(K, qa[p]) * K.decode(b[p]);
+        break :blk tail;
+    };
+    if (comptime !K.scaled) return s;
+    return finishNarrow(K, s, qa);
+}
+
+/// Apply a codec's dequantization to a narrow-activation contraction result.
+///
+/// `qa` is the activation row the contraction consumed: the affine zero-point
+/// term needs `sum(activation)`, and a symmetric codec ignores it. Every caller
+/// that accumulates `widenAct * decode` by hand (the strided gemm row) has to
+/// finish through here too, or it drops the scale exactly as [`dotNarrow`] used
+/// to.
+pub inline fn finishNarrow(comptime K: type, s: K.A, qa: []align(1) const K.ActT) K.A {
+    if (comptime !K.scaled) return s;
+    const a_sum: K.A = if (comptime K.affine) blk: {
+        var acc: K.A = 0.0;
+        for (qa) |v| acc += widenAct(K, v);
+        break :blk acc;
+    } else 0.0;
+    return K.finish(s, a_sum);
 }
 

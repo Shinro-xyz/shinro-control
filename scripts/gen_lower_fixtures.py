@@ -117,6 +117,29 @@ FI = {
         "tol": 2e-1,
         "desc": "4-wide dense+tanh, f64 workspace + bf16 compute domain",
     },
+    # Two real models at a narrow workspace. The four `narrow_*` graphs above are
+    # a dense layer and a tanh, so they exercise `gemm` — and nothing else. That
+    # left the conv, pool and fused-cell arms handing the f32 workspace buffer to
+    # kernels still declared `f64`, which is a compile error no fixture reached:
+    # the shipped graphs carry none of those ops. These two close that, over the
+    # real models whose op mix exposed it.
+    "narrow_ws_f32_conv": {
+        "kind": "onnx",
+        "root": "bench",
+        "model": "tasks/policies/models/cnn_fixture/cnn_fixture.onnx",
+        "workspace": "f32",
+        "tol": 1e-5,
+        "desc": "CNN fixture (conv + pool) at workspace = f32",
+    },
+    "narrow_ws_f32_cells": {
+        "kind": "onnx",
+        "root": "bench",
+        "model": "tasks/policies/models/drone_gru/policy_v26rnn_dr.onnx",
+        "obs_cfg": {"input_name": "state"},
+        "workspace": "f32",
+        "tol": 1e-4,
+        "desc": "real eco-drone GRU (fused gru_cell, H=128) at workspace = f32",
+    },
 }
 
 

@@ -96,6 +96,22 @@ scenario validation, not a silent override: it would either re-introduce the
 round-trip the knob exists to remove, or silently upgrade the arithmetic the
 operator asked for. Absent `compute` inherits the workspace element.
 
+**A scaled (integer) weight codec composes with a narrow `compute`.** The two
+knobs are orthogonal in the type system already — `Quant` carries the activation
+element and the accumulator as separate fields — so `weight_encoding = "q8"` with
+`compute = "f16"` is legal and yields the pair a deployment actually wants: i8
+storage *and* a narrow buffer, e.g. MobileNetV2 at 3.6 MiB on disk and 5.5 MiB of
+`.bss`. The accumulator stays **f64** in that pairing whatever the activation
+element: the scale immediate is f64, and applying it there costs one rounding per
+contraction instead of one per element. The activation element only rounds the
+operand, exactly as it does for a float codec.
+
+The narrow contraction path must therefore *finish* the row: `Quant.decode`
+returns the raw code for an integer element and the scale is applied once per
+contraction by `finish` (`dotNarrow` / `finishNarrow`), so a narrow path that
+skips it returns the answer in code units. That omission is why this pairing was
+refused at first, and it is now pinned by two kernel tests.
+
 **Refused by name, with the reason in the message:**
 
 - `workspace = "bf16"` — Zig has no `bf16` type, so the buffer would be `[]u16` and
