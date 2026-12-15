@@ -189,7 +189,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// one comparison per tap rather than two. At `kernel_h == 1` (a 1-D
         /// convolution) both loops are trip-count 1 and the whole walk folds to the
         /// one-dimensional one.
-        pub fn im2col(x: []align(1) const f64, cols: *[cols_len]f64) void {
+        pub fn im2col(comptime T: type, x: []align(1) const T, cols: *[cols_len]T) void {
             const h_in_i: isize = @intCast(h_in);
             const w_in_i: isize = @intCast(w_in);
             for (0..h_out) |py| {
@@ -254,19 +254,20 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// this group's own. The caller decides, because only the row count says
         /// which convention the weight was baked for.
         pub fn applyInto(
+            comptime T: type,
             comptime C: type,
-            x: []align(1) const f64,
+            x: []align(1) const T,
             w: []align(1) const la.WElem(C),
-            b: []align(1) const f64,
+            b: []align(1) const T,
             comptime bias_len: usize,
-            cols: *[cols_len]f64,
-            dst: []f64,
+            cols: *[cols_len]T,
+            dst: []T,
         ) void {
             comptime {
                 if (bias_len != 1 and bias_len != cout_s)
                     @compileError("conv: per-sample bias must be (cout_s,) or a scalar");
             }
-            im2col(x, cols);
+            im2col(T, x, cols);
             const K = la.codecOf(C);
             // An integer interior repays a two-pass prologue over the patch only
             // when the channel loop is there to share it and the patch can fill
@@ -282,9 +283,8 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     const a_scale = la.quantizeInto(f64, &qa, cols[j * patch_len ..][0..patch_len]);
                     for (0..cout_s) |o| {
                         const wrow = w[o * patch_len ..][0..patch_len];
-                        const bias = if (bias_len == 1) b[0] else b[o];
-                        dst[o * spatial_out + j] =
-                            K.finishInt(la.dotInt(patch_len, &qa, wrow), a_scale) + bias;
+                        const bias: f64 = if (bias_len == 1) b[0] else b[o];
+                        dst[o * spatial_out + j] = @floatCast(K.finishInt(la.dotInt(patch_len, &qa, wrow), a_scale) + bias);
                     }
                 }
                 return;
@@ -295,15 +295,15 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             const CF = if (K.int8) la.withAct(C, .f64) else C;
             for (0..cout_s) |o| {
                 const wrow = w[o * patch_len ..][0..patch_len];
-                const bias = if (bias_len == 1) b[0] else b[o];
+                const bias: f64 = if (bias_len == 1) b[0] else b[o];
                 for (0..spatial_out) |j| {
-                    dst[o * spatial_out + j] = la.dot(
-                        f64,
+                    dst[o * spatial_out + j] = @floatCast(la.dot(
+                        T,
                         patch_len,
                         CF,
                         cols[j * patch_len ..][0..patch_len],
                         wrow,
-                    ) + bias;
+                    ) + bias);
                 }
             }
         }
@@ -311,15 +311,16 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// [`applyInto`]'s block returned by value; see the module doc in
         /// linalg.zig for when to use which convention.
         pub fn apply(
+            comptime T: type,
             comptime C: type,
-            x: []align(1) const f64,
+            x: []align(1) const T,
             w: []align(1) const la.WElem(C),
-            b: []align(1) const f64,
+            b: []align(1) const T,
             comptime bias_len: usize,
-            cols: *[cols_len]f64,
-        ) [cout_s * spatial_out]f64 {
-            var out: [cout_s * spatial_out]f64 = undefined;
-            applyInto(C, x, w, b, bias_len, cols, &out);
+            cols: *[cols_len]T,
+        ) [cout_s * spatial_out]T {
+            var out: [cout_s * spatial_out]T = undefined;
+            applyInto(T, C, x, w, b, bias_len, cols, &out);
             return out;
         }
 
@@ -335,21 +336,22 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// reserved a `cout_s*spatial_out` stack array per group and then copied it
         /// into `out[si*cout_s*spatial_out..]`.
         pub fn forwardInto(
+            comptime T: type,
             comptime C: type,
-            x: []align(1) const f64,
+            x: []align(1) const T,
             w: []align(1) const la.WElem(C),
-            b: []align(1) const f64,
+            b: []align(1) const T,
             comptime bias_len: usize,
-            cols: *[cols_len]f64,
-            dst: []f64,
+            cols: *[cols_len]T,
+            dst: []T,
         ) void {
             comptime {
                 if (bias_len != 1 and bias_len != channel_out)
                     @compileError("conv: bias must be (channel_out,) or a scalar");
             }
             for (0..groups) |si| {
-                const xs: []align(1) const f64 = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
-                const bs: []align(1) const f64 = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
+                const xs: []align(1) const T = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
+                const bs: []align(1) const T = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
                 // Shared: the same rows for every group. Grouped: this group's own
                 // block, so the blob is (channel_out, patch_len) and grows with the
                 // group count the way torch's weight does.
@@ -358,6 +360,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                 else
                     w[si * cout_s * patch_len ..][0 .. cout_s * patch_len];
                 applyInto(
+                    T,
                     C,
                     xs,
                     ws,
@@ -373,15 +376,16 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// linalg.zig for when to use which convention. The VM's `.conv` arm uses
         /// `forwardInto`, because a layer's output is activation-sized.
         pub fn forward(
+            comptime T: type,
             comptime C: type,
-            x: []align(1) const f64,
+            x: []align(1) const T,
             w: []align(1) const la.WElem(C),
-            b: []align(1) const f64,
+            b: []align(1) const T,
             comptime bias_len: usize,
-            cols: *[cols_len]f64,
-        ) [channel_out * spatial_out]f64 {
-            var out: [channel_out * spatial_out]f64 = undefined;
-            forwardInto(C, x, w, b, bias_len, cols, &out);
+            cols: *[cols_len]T,
+        ) [channel_out * spatial_out]T {
+            var out: [channel_out * spatial_out]T = undefined;
+            forwardInto(T, C, x, w, b, bias_len, cols, &out);
             return out;
         }
     };

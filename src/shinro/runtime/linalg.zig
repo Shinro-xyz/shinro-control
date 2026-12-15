@@ -396,6 +396,20 @@ pub fn matrix_power (comptime n:usize, a:[]align(1) const f64, comptime p: usize
     return result;
 }
 
+/// `tanh` for the workspace element.
+///
+/// Zig's `std.math.tanh` has no `f16` implementation (`@compileError("tanh not
+/// implemented for f16")`), which makes an f16 workspace unbuildable for every
+/// recurrent cell, `tanh` and `gelu` — worth checking rather than assuming, and
+/// the check is what found it. Widening to `f32`, evaluating and rounding back
+/// is exact for `f64`/`f32` (nothing is widened) and loses nothing at `f16`: an
+/// f16 carries 11 mantissa bits, far fewer than the f32 evaluation preserves, so
+/// the result is that f16 rounding of the f32 tanh either way.
+inline fn tanhOf(comptime T: type, x: T) T {
+    if (comptime T == f16) return @floatCast(std.math.tanh(@as(f32, x)));
+    return std.math.tanh(x);
+}
+
 /// Elementwise hyperbolic tangent: `out[i] = tanh(a[i])`. Shape-preserving.
 pub fn tanh (comptime T: type, comptime m: usize, a: []align(1) const T) [m]T {
     var result: [m]T= undefined;
@@ -405,7 +419,7 @@ pub fn tanh (comptime T: type, comptime m: usize, a: []align(1) const T) [m]T {
 
 /// [`tanh`] writing into caller-owned `dst`; see [`matmulInto`] for why.
 pub fn tanhInto (comptime T: type, dst: []T, comptime m: usize, a: []align(1) const T) void {
-    for (0..m) |i| dst[i]= std.math.tanh(a[i]);
+    for (0..m) |i| dst[i]= tanhOf(T, a[i]);
 }
 
 /// Index of the maximum element (`np.argmax` semantics: ties resolve to the
@@ -797,7 +811,7 @@ pub fn geluInto(comptime T: type, dst: []T, comptime m: usize, a: []align(1) con
     for (0..m) |i| {
         const x = a[i];
         const cube = if (comptime T == f64) std.math.pow(f64, x, 3.0) else x * x * x;
-        dst[i] = 0.5 * x * (1.0 + std.math.tanh(c * (x + 0.044715 * cube)));
+        dst[i] = 0.5 * x * (1.0 + tanhOf(T, c * (x + 0.044715 * cube)));
     }
 }
 
@@ -858,30 +872,31 @@ pub fn eluInto(comptime T: type, dst: []T, comptime m: usize, comptime alpha: f6
 ///     port, which is exactly the ML-Agents `recurrent_in`/`recurrent_out`
 ///     layout (`[h ‖ c]`, h first).
 pub fn lstm_cell(
+    comptime T: type,
     comptime H: usize,
     comptime I: usize,
     comptime C: type,
-    x: []align(1) const f64,
+    x: []align(1) const T,
     w: []align(1) const WElem(codecW(C)),
     r: []align(1) const WElem(codecR(C)),
-    b: []align(1) const f64,
-    h_prev: []align(1) const f64,
-    c_prev: []align(1) const f64,
-) [2 * H]f64 {
+    b: []align(1) const T,
+    h_prev: []align(1) const T,
+    c_prev: []align(1) const T,
+) [2 * H]T {
     const KW = codecW(C);
     const KR = codecR(C);
-    const gx = matvec(f64, 4 * H, I, KW, w, x); // x·Wᵀ
-    const gh = matvec(f64, 4 * H, H, KR, r, h_prev); // h·Rᵀ
+    const gx = matvec(T, 4 * H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(T, 4 * H, H, KR, r, h_prev); // h·Rᵀ
 
-    var out: [2 * H]f64 = undefined;
+    var out: [2 * H]T = undefined;
     for (0..H) |j| {
-        const i_g = sigmoid1(gx[j] + gh[j] + b[j] + b[4 * H + j]);
-        const o_g = sigmoid1(gx[H + j] + gh[H + j] + b[H + j] + b[5 * H + j]);
-        const f_g = sigmoid1(gx[2 * H + j] + gh[2 * H + j] + b[2 * H + j] + b[6 * H + j]);
-        const g_g = std.math.tanh(gx[3 * H + j] + gh[3 * H + j] + b[3 * H + j] + b[7 * H + j]);
+        const i_g = sigmoid1(T, gx[j] + gh[j] + b[j] + b[4 * H + j]);
+        const o_g = sigmoid1(T, gx[H + j] + gh[H + j] + b[H + j] + b[5 * H + j]);
+        const f_g = sigmoid1(T, gx[2 * H + j] + gh[2 * H + j] + b[2 * H + j] + b[6 * H + j]);
+        const g_g = tanhOf(T, gx[3 * H + j] + gh[3 * H + j] + b[3 * H + j] + b[7 * H + j]);
         const c_next = f_g * c_prev[j] + i_g * g_g;
         out[H + j] = c_next;
-        out[j] = o_g * std.math.tanh(c_next);
+        out[j] = o_g * tanhOf(T, c_next);
     }
     return out;
 }
@@ -906,48 +921,52 @@ pub fn lstm_cell(
 /// Returns:
 ///     `(H,)` the next hidden state.
 pub fn gru_cell(
+    comptime T: type,
     comptime H: usize,
     comptime I: usize,
     comptime lbr: bool,
     comptime C: type,
-    x: []align(1) const f64,
+    x: []align(1) const T,
     w: []align(1) const WElem(codecW(C)),
     r: []align(1) const WElem(codecR(C)),
-    b: []align(1) const f64,
-    h_prev: []align(1) const f64,
-) [H]f64 {
+    b: []align(1) const T,
+    h_prev: []align(1) const T,
+) [H]T {
     const KW = codecW(C);
     const KR = codecR(C);
-    const gx = matvec(f64, 3 * H, I, KW, w, x); // x·Wᵀ
-    const gh = matvec(f64, 3 * H, H, KR, r, h_prev); // h·Rᵀ
+    const gx = matvec(T, 3 * H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(T, 3 * H, H, KR, r, h_prev); // h·Rᵀ
 
-    var z: [H]f64 = undefined;
-    var r_g: [H]f64 = undefined;
+    var z: [H]T = undefined;
+    var r_g: [H]T = undefined;
     for (0..H) |j| {
-        z[j] = sigmoid1(gx[j] + gh[j] + b[j] + b[3 * H + j]);
-        r_g[j] = sigmoid1(gx[H + j] + gh[H + j] + b[H + j] + b[4 * H + j]);
+        z[j] = sigmoid1(T, gx[j] + gh[j] + b[j] + b[3 * H + j]);
+        r_g[j] = sigmoid1(T, gx[H + j] + gh[H + j] + b[H + j] + b[4 * H + j]);
     }
 
-    var out: [H]f64 = undefined;
+    var out: [H]T = undefined;
     if (lbr) {
         for (0..H) |j| {
-            const n = std.math.tanh(gx[2 * H + j] + r_g[j] * (gh[2 * H + j] + b[5 * H + j]) + b[2 * H + j]);
+            const n = tanhOf(T, gx[2 * H + j] + r_g[j] * (gh[2 * H + j] + b[5 * H + j]) + b[2 * H + j]);
             out[j] = (1.0 - z[j]) * n + z[j] * h_prev[j];
         }
     } else {
         // (r ⊙ H)·Rhᵀ — the reset is applied to h BEFORE the recurrent
         // matmul, so this is not the same product the lbr=1 branch uses.
         // Rh is R's third H-row block: offset (2H)·H into the (3H, H) matrix.
-        var rh: [H]f64 = undefined;
+        var rh: [H]T = undefined;
         for (0..H) |j| rh[j] = r_g[j] * h_prev[j];
-        var ghr: [H]f64 = undefined;
+        var ghr: [H]T = undefined;
         for (0..H) |j| {
-            var s: f64 = 0.0;
-            for (0..H) |p| s += KR.decode(r[(2 * H + j) * H + p]) * rh[p];
-            ghr[j] = s;
+            // Accumulated in the codec's accumulator, not in T: this is the
+            // one contraction the cell does by hand, so it keeps the same
+            // width as the `matvec` above it.
+            var s: KR.A = 0.0;
+            for (0..H) |p| s += KR.decode(r[(2 * H + j) * H + p]) * @as(KR.A, @floatCast(rh[p]));
+            ghr[j] = @floatCast(s);
         }
         for (0..H) |j| {
-            const n = std.math.tanh(gx[2 * H + j] + ghr[j] + b[5 * H + j] + b[2 * H + j]);
+            const n = tanhOf(T, gx[2 * H + j] + ghr[j] + b[5 * H + j] + b[2 * H + j]);
             out[j] = (1.0 - z[j]) * n + z[j] * h_prev[j];
         }
     }
@@ -966,28 +985,29 @@ pub fn gru_cell(
 /// Returns:
 ///     `(H,)` the next hidden state.
 pub fn rnn_cell(
+    comptime T: type,
     comptime H: usize,
     comptime I: usize,
     comptime C: type,
-    x: []align(1) const f64,
+    x: []align(1) const T,
     w: []align(1) const WElem(codecW(C)),
     r: []align(1) const WElem(codecR(C)),
-    b: []align(1) const f64,
-    h_prev: []align(1) const f64,
-) [H]f64 {
+    b: []align(1) const T,
+    h_prev: []align(1) const T,
+) [H]T {
     const KW = codecW(C);
     const KR = codecR(C);
-    const gx = matvec(f64, H, I, KW, w, x); // x·Wᵀ
-    const gh = matvec(f64, H, H, KR, r, h_prev); // h·Rᵀ
-    var out: [H]f64 = undefined;
-    for (0..H) |j| out[j] = std.math.tanh(gx[j] + gh[j] + b[j] + b[H + j]);
+    const gx = matvec(T, H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(T, H, H, KR, r, h_prev); // h·Rᵀ
+    var out: [H]T = undefined;
+    for (0..H) |j| out[j] = tanhOf(T, gx[j] + gh[j] + b[j] + b[H + j]);
     return out;
 }
 
 /// Scalar logistic sigmoid `1 / (1 + exp(-x))` — the gate activation the
 /// recurrent cells apply elementwise (the vector `sigmoid` above is the same
 /// map over a buffer; this avoids materialising one).
-fn sigmoid1(x: f64) f64 {
+fn sigmoid1(comptime T: type, x: T) T {
     return 1.0 / (1.0 + std.math.exp(-x));
 }
 
@@ -1193,14 +1213,15 @@ pub fn cholesky(comptime n: usize, a: []align(1) const f64) [n * n]f64 {
 ///     are read. The VM gives every node its own workspace slot, which is what
 ///     makes that safe; do not call this with overlapping buffers.
 pub fn attention(
+    comptime T: type,
     comptime heads: usize,
     comptime seq_len: usize,
     comptime head_dim: usize,
     comptime scale_arg: f64,
-    q: []align(1) const f64,
-    k: []align(1) const f64,
-    v: []align(1) const f64,
-    out: *[seq_len * heads * head_dim]f64,
+    q: []align(1) const T,
+    k: []align(1) const T,
+    v: []align(1) const T,
+    out: *[seq_len * heads * head_dim]T,
 ) void {
     const w = heads * head_dim; // token row stride
     const scale: f64 = if (scale_arg >= 0.0) scale_arg
@@ -1208,23 +1229,28 @@ pub fn attention(
 
     for (0..heads) |h| {
         const off = h * head_dim;
-        var p: [seq_len]f64 = undefined;
+        var p: [seq_len]T = undefined;
         for (0..seq_len) |i| {
             // This query row's scores against every key, for this head. Each dot
             // runs over contiguous head_dim floats, so it routes through the
-            // SIMD `dot` for a policy-sized head width (>= SIMD_MIN_K).
+            // SIMD `dot` for a policy-sized head width (>= SIMD_MIN_K). The dot
+            // returns an f64 accumulator and the score is stored in T, so a
+            // narrow workspace rounds the score once, before the softmax.
             for (0..seq_len) |j| {
-                p[j] = scale * dot(f64, head_dim, F64, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]);
+                p[j] = @floatCast(scale * dot(T, head_dim, T, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]));
             }
             // The existing softmax kernel, one row — no second implementation to
             // keep in step. The call's result location is `pr`, so the returned
             // row is constructed there rather than copied.
-            const pr: [seq_len]f64 = softmax_rows(f64, 1, seq_len, &p);
-            // out_row = P V_h, written straight into the destination slot.
+            const pr: [seq_len]T = softmax_rows(T, 1, seq_len, &p);
+            // out_row = P V_h, written straight into the destination slot. The
+            // P·V reduction accumulates in f64 like the softmax sum does: it is
+            // one sum over the whole key axis, so it keeps the wide accumulator
+            // the narrow workspace does not take away.
             for (0..head_dim) |t| {
                 var acc: f64 = 0.0;
                 for (0..seq_len) |j| acc += pr[j] * v[j * w + off + t];
-                out[i * w + off + t] = acc;
+                out[i * w + off + t] = @floatCast(acc);
             }
         }
     }

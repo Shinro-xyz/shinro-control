@@ -806,6 +806,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // `weightsAt` reads the blob that tag chose. node_input_at knows
                     // only .cst, so a narrow weight can never arrive by accident.
                     C.forwardInto(
+                        f64,
                         codecAt(wi),
                         x,
                         weightsAt(wi, &workspace),
@@ -824,7 +825,7 @@ pub fn Vm(comptime Ctx: type) type {
                 .pool => {
                     const x = node_input(g.nodes[0..], node, &workspace);
                     const C = PoolType(g, node);
-                    C.forward(x, out[0..C.out_len]);
+                    C.forward(f64, x, out[0..C.out_len]);
                 },
                 // .lstm / .gru / .rnn — one fused recurrent step each
                 // (linalg.lstm_cell / gru_cell / rnn_cell). Operands are
@@ -856,6 +857,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.lstm_cell(
+                        f64,
                         H,
                         I,
                         la.Cells(codecAt(wi), codecAt(ri)),
@@ -885,6 +887,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.gru_cell(
+                        f64,
                         H,
                         I,
                         lbr,
@@ -912,6 +915,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const wi = comptime node.inputs[1];
                     const ri = comptime node.inputs[2];
                     const res = la.rnn_cell(
+                        f64,
                         H,
                         I,
                         la.Cells(codecAt(wi), codecAt(ri)),
@@ -941,7 +945,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // the node's own (gated) shape. Both are thin pointers, and
                     // f64 alignment is already inside the workspace's.
                     const dst: *[A.out_len]f64 = @ptrCast(out.ptr);
-                    la.attention(A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
+                    la.attention(f64, A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
                 },
                 // .concat — join operands along `node.aux` (0 = leading axis,
                 // 1 = trailing axis of a 2-D tensor) by copying into the output
