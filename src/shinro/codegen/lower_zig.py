@@ -179,6 +179,32 @@ def lower_zig(
         for pos, src in enumerate(cnode.inputs):
             consumers.setdefault(int(src), []).append((ci, pos))
 
+    # --- narrow workspace: constants move into the workspace ---
+    # `const_blob` is f64 (and the narrow weight blobs carry their own codec), so a
+    # constant read through the generic operand path (`node_input_at`) would have
+    # the wrong element once the workspace narrows. Rather than convert per read,
+    # give those constants a slot and materialise them once per tick: under a
+    # narrow workspace a constant that participates in arithmetic *is* workspace
+    # data. A contraction weight never takes this path -- it is read through its
+    # codec by `weightsAt` -- so no weight-sized blob is ever duplicated.
+    #
+    # Slots are appended after the live set, so with the default f64 workspace
+    # nothing is allocated and `offsets`/`buf_len` are byte-for-byte unchanged.
+    cst_slots = [0] * len(g.nodes)
+    if WORKSPACE_BYTES[workspace] != 8:
+        extra = 0
+        for _i, _node in enumerate(g.nodes):
+            # "const" is the graph op; "cst" is the *encoded* op _encode_node
+            # returns, which does not exist yet at this point.
+            if _node.op != "const":
+                continue
+            if _is_contraction_weight(_i, _node, consumers, g):
+                continue
+            cst_slots[_i] = buf_len + extra  # 0 sentinel: no slot, read the blob
+            extra += int(np.prod(_node.shape)) if _node.shape else 1
+        buf_len += extra
+
+
     # Which storage encoding each const got, and the int8 scales. A const stays on
     # the f64 blob unless its consumers are one of the five arms that can read a
     # narrow weight (and, for f32, unless it is f32-exact — that path promises no
@@ -267,6 +293,11 @@ def lower_zig(
     lines.append("};")
     lines.append("")
     lines.append(f"pub const buf_len = {buf_len};")
+    # Per-node workspace slot for a baked constant, or 0 when it has none and is
+    # read straight from `const_blob` (always the case at the f64 workspace).
+    lines.append("pub const cst_slot = [_]usize{")
+    lines.append("    " + ", ".join(str(s) for s in cst_slots) + ",")
+    lines.append("};")
     # The Zig build reads this flag and links the OSQP solver only when needed.
     lines.append("pub const has_solve_qp = " + ("true" if any(n.op == "solve_qp" for n in g.nodes) else "false") + ";")
     lines.append(f"pub const n_outputs = {len(cg.outputs)};")

@@ -24,6 +24,9 @@ pub const Node = struct {
 };
 
 pub const buf_len = 48;
+pub const cst_slot = [_]usize{
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
 pub const has_solve_qp = false;
 pub const n_outputs = 1;
 
