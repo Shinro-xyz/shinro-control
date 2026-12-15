@@ -52,14 +52,14 @@ test "geometry: the 1-D collapse is exact, not approximate" {
 test "max: plain sliding window" {
     const x = [_]f64{ 1, 3, 2, 4 };
     var out: [plain_max.out_len]f64 = undefined;
-    plain_max.forward(&x, &out);
+    plain_max.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{ 3, 3, 4 }, out);
 }
 
 test "average: plain sliding window" {
     const x = [_]f64{ 1, 3, 2, 4 };
     var out: [plain_avg.out_len]f64 = undefined;
-    plain_avg.forward(&x, &out);
+    plain_avg.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{ 2, 2.5, 3 }, out);
 }
 
@@ -68,7 +68,7 @@ test "max: padding contributes -inf, so it never wins" {
     try std.testing.expectEqual(@as(usize, 4), p.spatial_out);
     const x = [_]f64{ 1, 3, 2, 4 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     // windows: [-inf,1,3] [1,3,2] [3,2,4] [2,4,-inf]
     try std.testing.expectEqual([_]f64{ 3, 3, 4, 4 }, out);
 }
@@ -77,7 +77,7 @@ test "average: the divisor excludes padding by default" {
     const p = pool.Pool1d(.{ .channel_in = 1, .kernel = 3, .l_in = 4, .pad = 1, .average = true });
     const x = [_]f64{ 1, 3, 2, 4 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     // 4/2, 6/3, 9/3, 6/2 — the edge windows divide by 2, not by 3
     try std.testing.expectEqual([_]f64{ 2, 2, 3, 3 }, out);
 }
@@ -93,7 +93,7 @@ test "average: count_include_pad divides by the padded window" {
     });
     const x = [_]f64{ 1, 3, 2, 4 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     // 4/3, 6/3, 9/3, 6/3 — the padded taps are counted but contribute nothing
     try std.testing.expectApproxEqAbs(@as(f64, 4.0 / 3.0), out[0], 1e-15);
     try std.testing.expectEqual(@as(f64, 2), out[1]);
@@ -106,7 +106,7 @@ test "stride: positions skip taps, not windows" {
     try std.testing.expectEqual(@as(usize, 2), p.spatial_out);
     const x = [_]f64{ 1, 3, 2, 4, 5 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{ 3, 4 }, out);
 }
 
@@ -115,7 +115,7 @@ test "dilation: reads every d-th tap inside the window span" {
     try std.testing.expectEqual(@as(usize, 5), p.spatial_out);
     const x = [_]f64{ 1, 9, 2, 9, 3, 9, 4 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     // (x[0],x[2]) (x[1],x[3]) (x[2],x[4]) (x[3],x[5]) (x[4],x[6])
     try std.testing.expectEqual([_]f64{ 2, 9, 3, 9, 4 }, out);
 }
@@ -131,7 +131,7 @@ test "2-D: the window walks h outer, w inner" {
     try std.testing.expectEqual(@as(usize, 4), p.spatial_out);
     const x = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{ 6, 8, 14, 16 }, out);
 }
 
@@ -147,7 +147,7 @@ test "2-D: ceil_mode reads the partial window at the edge" {
     try std.testing.expectEqual(@as(usize, 4), p.spatial_out);
     const x = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{ 5, 6, 8, 9 }, out);
 }
 
@@ -161,7 +161,7 @@ test "global: kernel == in_shape is one window per channel" {
     try std.testing.expectEqual(@as(usize, 1), p.spatial_out);
     const x = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{8.5}, out);
 }
 
@@ -176,6 +176,6 @@ test "multi-channel: channel-major write order" {
     // ch0 = 1..4, ch1 = 10,20,30,40
     const x = [_]f64{ 1, 2, 3, 4, 10, 20, 30, 40 };
     var out: [p.out_len]f64 = undefined;
-    p.forward(&x, &out);
+    p.forward(f64, &x, &out);
     try std.testing.expectEqual([_]f64{ 4, 40 }, out);
 }

@@ -364,6 +364,22 @@ pub fn Vm(comptime Ctx: type) type {
             }
         }
 
+        /// The element every activation slot is stored in — the graph's
+        /// `[compile].workspace` choice, emitted as `g.ws`. It is `f64` unless the
+        /// build asked for a narrow workspace, in which case the whole step buffer
+        /// is narrow and the arithmetic between nodes runs narrow too (not merely
+        /// the contraction interiors, which is what `compute` covers).
+        ///
+        /// `W` is a *comptime* type: choosing it instantiates every kernel once at
+        /// that element, so there is no runtime dispatch and no per-element branch.
+        /// The C-ABI stays f64 — `entry.zig` converts per port element, in the
+        /// `.inp`/`.out` arms below.
+        const W = switch (g.ws) {
+            .f64 => f64,
+            .f32 => f32,
+            .f16 => f16,
+        };
+
         /// Per-tick workspace: every node's output slot is a slice of `workspace`,
         /// addressed by `g.offsets`. Declared at container scope rather than as a
         /// local in `step` so its size — `g.buf_len` f64, tens of MiB for large
@@ -375,7 +391,7 @@ pub fn Vm(comptime Ctx: type) type {
         /// deployment model (one control loop, one tick at a time) and matches the
         /// QP path's statically-allocated `solver` global. The graph writes every
         /// slot before it is read, so the buffer needs no initialization.
-        var workspace: [g.buf_len]f64 align(16) = undefined;
+        var workspace: [g.buf_len]W align(16) = undefined;
 
         /// im2col scratch, sized to the largest conv node in the graph (a
         /// zero-length array when there is none). At container scope for the same
@@ -383,7 +399,7 @@ pub fn Vm(comptime Ctx: type) type {
         /// would overflow a stack frame. Process-global like `workspace`, so `step`
         /// stays non-reentrant and not thread-safe.
         const conv_scratch_len = convScratchLen(g);
-        var conv_scratch: [conv_scratch_len]f64 align(16) = undefined;
+        var conv_scratch: [conv_scratch_len]W align(16) = undefined;
 
         /// Run one tick of the closed-loop step through the generated node table.
         ///
@@ -463,15 +479,19 @@ pub fn Vm(comptime Ctx: type) type {
             switch (node.op) {
                 // Unreachable (consts are skipped above); kept for exhaustiveness.
                 .cst, .cst_f32, .cst_f16, .cst_bf16, .cst_q8 => {},
+                // The two C-ABI arms are where the port element (f64, frozen by the
+                // Cake ABI) meets the workspace element (`W`). The conversion lives
+                // here, one per port element, so the ABI header and `entry.zig` never
+                // learn about `W`; for the f64 default both casts fold away.
                 .inp => {
-                    for (0..node.rows * node.cols) |j| out[j] = inputs[node.aux + j];
+                    for (0..node.rows * node.cols) |j| out[j] = @floatCast(inputs[node.aux + j]);
                 },
                 .out => {
                     const src = node_input(g.nodes[0..], node, &workspace);
                     if (node.aux < g.n_outputs) {
-                        for (0..node.rows * node.cols) |j| outputs[g.output_offsets[node.aux] + j] = src[j];
+                        for (0..node.rows * node.cols) |j| outputs[g.output_offsets[node.aux] + j] = @floatCast(src[j]);
                     } else {
-                        for (0..node.rows * node.cols) |j| state_out[g.state_offsets[node.aux - g.n_outputs] + j] = src[j];
+                        for (0..node.rows * node.cols) |j| state_out[g.state_offsets[node.aux - g.n_outputs] + j] = @floatCast(src[j]);
                     }
                 },
                 .matmul => {
@@ -488,13 +508,13 @@ pub fn Vm(comptime Ctx: type) type {
                     // slots for it.
                     if (left.vec) {
                         // vecmat: (k,) @ (k, n) -> (n,) — a genuinely 1-D left operand
-                        la.vecmatInto(f64, out, left.rows, node.rows, a, b);
+                        la.vecmatInto(W, out, left.rows, node.rows, a, b);
                     } else if (right.vec) {
                         // matvec: (m, k) @ (k,) -> (m,)
-                        la.matvecInto(f64, out, node.rows, right.rows, la.F64, a, b);
+                        la.matvecInto(W, out, node.rows, right.rows, W, a, b);
                     } else {
                         // matmul: (m, k) @ (k, n) -> (m, n); also covers (m,1)@(1,n) (k=1)
-                        la.matmulInto(f64, out, node.rows, left.cols, node.cols, a, b);
+                        la.matmulInto(W, out, node.rows, left.cols, node.cols, a, b);
                     }
                 },
                 .add => ew2(g.nodes[0..], node, i, &workspace, .add),
@@ -602,15 +622,15 @@ pub fn Vm(comptime Ctx: type) type {
                 },
                 .tanh => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.tanhInto(f64, out, node.rows * node.cols, s);
+                    la.tanhInto(W, out, node.rows * node.cols, s);
                 },
                 .relu => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.reluInto(f64, out, node.rows * node.cols, s);
+                    la.reluInto(W, out, node.rows * node.cols, s);
                 },
                 .sigmoid => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.sigmoidInto(f64, out, node.rows * node.cols, s);
+                    la.sigmoidInto(W, out, node.rows * node.cols, s);
                 },
                 .softmax => {
                     // Last-axis softmax (numpy axis=-1). A 1-D node is stored as
@@ -618,17 +638,17 @@ pub fn Vm(comptime Ctx: type) type {
                     // length n (rows*cols), never as n rows of length 1.
                     const s = node_input(g.nodes[0..], node, &workspace);
                     if (node.vec)
-                        la.softmax_rowsInto(f64, out, 1, node.rows, s)
+                        la.softmax_rowsInto(W, out, 1, node.rows, s)
                     else
-                        la.softmax_rowsInto(f64, out, node.rows, node.cols, s);
+                        la.softmax_rowsInto(W, out, node.rows, node.cols, s);
                 },
                 .gelu => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.geluInto(f64, out, node.rows * node.cols, s);
+                    la.geluInto(W, out, node.rows * node.cols, s);
                 },
                 .elu => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.eluInto(f64, out, node.rows * node.cols, g.elu_alpha[node.aux], s);
+                    la.eluInto(W, out, node.rows * node.cols, g.elu_alpha[node.aux], s);
                 },
                 // .leaky_relu — x if x >= 0 else alpha*x. No linalg kernel (no exp):
                 // alpha is baked into g.leaky_relu_alpha (aux = table index), like
@@ -662,7 +682,7 @@ pub fn Vm(comptime Ctx: type) type {
                             @compileError("layernorm: bias must have one entry per normalized feature (cols)");
                         }
                     }
-                    la.layernorm_rowsInto(f64, 
+                    la.layernorm_rowsInto(W, 
                         out,
                         if (node.vec) 1 else node.rows,
                         if (node.vec) node.rows else node.cols,
@@ -674,7 +694,7 @@ pub fn Vm(comptime Ctx: type) type {
                 },
                 .exp => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.elementwise_exponentialInto(f64, out, node.rows * node.cols, s);
+                    la.elementwise_exponentialInto(W, out, node.rows * node.cols, s);
                 },
                 // .sqrt / .log — elementwise maps of the std builtins, so they need
                 // no linalg kernel (like .pow's std.math.pow). Negative sqrt / log
@@ -689,16 +709,16 @@ pub fn Vm(comptime Ctx: type) type {
                 },
                 .sin => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.sin_vecInto(f64, out, node.rows * node.cols, s);
+                    la.sin_vecInto(W, out, node.rows * node.cols, s);
                 },
                 .cos => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    la.cos_vecInto(f64, out, node.rows * node.cols, s);
+                    la.cos_vecInto(W, out, node.rows * node.cols, s);
                 },
                 .argmax => {
                     const s = node_input(g.nodes[0..], node, &workspace);
                     const n_in = g.nodes[node.inputs[0]].rows * g.nodes[node.inputs[0]].cols;
-                    const idx = la.argmax(f64, n_in, s);
+                    const idx = la.argmax(W, n_in, s);
                     out[0] = @floatFromInt(idx);
                 },
                 .min => {
@@ -709,7 +729,7 @@ pub fn Vm(comptime Ctx: type) type {
                     const s = node_input(g.nodes[0..], node, &workspace);
                     const src = g.nodes[node.inputs[0]];
                     if (node.aux == 0) {
-                        const r = la.min_all(f64, src.rows * src.cols, s);
+                        const r = la.min_all(W, src.rows * src.cols, s);
                         out[0] = r[0];
                     } else if (node.aux == 1) {
                         const r = la.min_axis0(f64, src.rows, src.cols, s);
@@ -722,7 +742,7 @@ pub fn Vm(comptime Ctx: type) type {
                 .one_hot => {
                     const s = node_input(g.nodes[0..], node, &workspace);
                     const idx: usize = @intFromFloat(s[0]);
-                    la.onehotInto(f64, out, node.rows, idx);
+                    la.onehotInto(W, out, node.rows, idx);
                 },
                 .slice => {
                     const s = node_input(g.nodes[0..], node, &workspace);
@@ -774,7 +794,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // of its source node: `codecAt` turns the baked tag into the
                     // kernel's codec type and `weightsAt` reads the blob that tag
                     // chose. One arm, one kernel per encoding present in the graph.
-                    la.gemmInto(f64, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi, &workspace), c, clen);
+                    la.gemmInto(W, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi, &workspace), c, clen);
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
                 // conv.Conv2d (im2col → the channel-major contraction), with
@@ -945,7 +965,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // the node's own (gated) shape. Both are thin pointers, and
                     // f64 alignment is already inside the workspace's.
                     const dst: *[A.out_len]f64 = @ptrCast(out.ptr);
-                    la.attention(f64, A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
+                    la.attention(W, A.heads, A.seq_len, A.head_dim, A.scale, q, k, v, dst);
                 },
                 // .concat — join operands along `node.aux` (0 = leading axis,
                 // 1 = trailing axis of a 2-D tensor) by copying into the output
@@ -994,13 +1014,13 @@ pub fn Vm(comptime Ctx: type) type {
                         if (node.rows * node.cols != want) @compileError("gather: output slot size mismatch");
                     }
                     if (node.aux == 0 and x_n.vec) {
-                        const res = la.gather_index(f64, n_idx, x_n.rows, x, idx);
+                        const res = la.gather_index(W, n_idx, x_n.rows, x, idx);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     } else if (node.aux == 0) {
-                        const res = la.gather_rows(f64, n_idx, x_n.cols, x_n.rows, x, idx);
+                        const res = la.gather_rows(W, n_idx, x_n.cols, x_n.rows, x, idx);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     } else {
-                        const res = la.gather_cols(f64, x_n.rows, n_idx, x_n.cols, x, idx);
+                        const res = la.gather_cols(W, x_n.rows, n_idx, x_n.cols, x, idx);
                         for (0..node.rows * node.cols) |j| out[j] = res[j];
                     }
                 },
@@ -1074,7 +1094,7 @@ pub fn Vm(comptime Ctx: type) type {
         ///     self_idx: The node's index in `nodes` (its buffer offset).
         ///     buf: The shared step buffer (written at the node's offset).
         ///     op: Which binary op to apply (add, sub, mul, div, ne, lt, pow).
-        inline fn ew2(nodes: []const g.Node, node: g.Node, self_idx: usize, buf: *[g.buf_len]f64, op: BinOp) void {
+        inline fn ew2(nodes: []const g.Node, node: g.Node, self_idx: usize, buf: *[g.buf_len]W, op: BinOp) void {
             const a = node_input_at(nodes, node.inputs[0], buf);
             const b = node_input_at(nodes, node.inputs[1], buf);
             const a_n = nodes[node.inputs[0]];
@@ -1117,7 +1137,7 @@ pub fn Vm(comptime Ctx: type) type {
         ///
         /// Returns:
         ///     A fixed-length slice of `buf` covering the input node's slot.
-        fn node_input(nodes: []const g.Node, node: g.Node, buf: *[g.buf_len]f64) []align(1) const f64 {
+        fn node_input(nodes: []const g.Node, node: g.Node, buf: *[g.buf_len]W) []align(1) const W {
             return node_input_at(nodes, node.inputs[0], buf);
         }
 
@@ -1176,7 +1196,7 @@ pub fn Vm(comptime Ctx: type) type {
         /// node the lowering could not bake — which lives in the workspace. Every
         /// other case is a constant by construction: `_weight_tags` only tags
         /// constants, and only when every consumer is one of the five arms below.
-        fn weightsAt(comptime wi: usize, buf: *[g.buf_len]f64) []align(1) const la.WElem(codecAt(wi)) {
+        fn weightsAt(comptime wi: usize, buf: *[g.buf_len]W) []align(1) const la.WElem(codecAt(wi)) {
             const n = g.nodes[wi];
             const len = n.rows * n.cols;
             if (comptime g.qtag[wi] == .f64) return node_input_at(g.nodes[0..], wi, buf);
@@ -1186,7 +1206,7 @@ pub fn Vm(comptime Ctx: type) type {
             return g.const_blob_q8[n.aux..][0..len];
         }
 
-        fn node_input_at(nodes: []const g.Node, idx: usize, buf: *[g.buf_len]f64) []align(1) const f64 {
+        fn node_input_at(nodes: []const g.Node, idx: usize, buf: *[g.buf_len]W) []align(1) const W {
             const n = nodes[idx];
             // .cst nodes live in the baked const_blob and are never copied into the
             // workspace (their switch arm is a no-op), so read them in place. This is

@@ -39,7 +39,7 @@ test "im2col: contiguous window matrix, position-major" {
     const x = [_]f64{ 1, 2, 3, 4, 5 };
     // row p holds (x[p], x[p+1]) for p in 0..3
     var cols: [plain.cols_len]f64 = undefined;
-    plain.im2col(&x, &cols);
+    plain.im2col(f64, &x, &cols);
     try std.testing.expectEqual([_]f64{ 1, 2, 2, 3, 3, 4, 4, 5 }, cols);
 }
 
@@ -48,7 +48,7 @@ test "im2col: zero padding on both edges" {
     const x = [_]f64{ 1, 2, 3, 4 };
     // p=0 sees (0,1,2); p=3 sees (3,4,0)
     var cols: [c.cols_len]f64 = undefined;
-    c.im2col(&x, &cols);
+    c.im2col(f64, &x, &cols);
     try std.testing.expectEqual(
         [_]f64{ 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 0 },
         cols,
@@ -61,7 +61,7 @@ test "apply: cross-correlation (no kernel flip)" {
     const b = [_]f64{0.0};
     // out[p] = x[p]*1 + x[p+1]*1 — a true convolution would reverse w
     var cols: [plain.cols_len]f64 = undefined;
-    try std.testing.expectEqual([_]f64{ 3, 5, 7, 9 }, plain.apply(f64, &x, &w, &b, 1, &cols));
+    try std.testing.expectEqual([_]f64{ 3, 5, 7, 9 }, plain.apply(f64, f64, &x, &w, &b, 1, &cols));
 }
 
 test "apply: pad + stride" {
@@ -71,7 +71,7 @@ test "apply: pad + stride" {
     const b = [_]f64{0.0};
     // windows (0,1,2), (2,3,4), (4,5,6)
     var cols: [c.cols_len]f64 = undefined;
-    try std.testing.expectEqual([_]f64{ 3, 9, 15 }, c.apply(f64, &x, &w, &b, 1, &cols));
+    try std.testing.expectEqual([_]f64{ 3, 9, 15 }, c.apply(f64, f64, &x, &w, &b, 1, &cols));
 }
 
 test "apply: dilation" {
@@ -81,7 +81,7 @@ test "apply: dilation" {
     const b = [_]f64{0.0};
     // taps at p, p+2, p+4
     var cols: [c.cols_len]f64 = undefined;
-    try std.testing.expectEqual([_]f64{ 6, 8, 10, 12 }, c.apply(f64, &x, &w, &b, 1, &cols));
+    try std.testing.expectEqual([_]f64{ 6, 8, 10, 12 }, c.apply(f64, f64, &x, &w, &b, 1, &cols));
 }
 
 test "apply: multi-channel contracts over channels" {
@@ -91,7 +91,7 @@ test "apply: multi-channel contracts over channels" {
     const w = [_]f64{ 1, 1, 1, 1 }; // (cout_g=1, cin_g*kernel=4)
     const b = [_]f64{0.0};
     var cols: [c.cols_len]f64 = undefined;
-    try std.testing.expectEqual([_]f64{ 33, 55, 77 }, c.apply(f64, &x, &w, &b, 1, &cols));
+    try std.testing.expectEqual([_]f64{ 33, 55, 77 }, c.apply(f64, f64, &x, &w, &b, 1, &cols));
 }
 
 test "apply: channel-major output with a per-channel bias" {
@@ -104,7 +104,7 @@ test "apply: channel-major output with a per-channel bias" {
     var cols: [c.cols_len]f64 = undefined;
     try std.testing.expectEqual(
         [_]f64{ 3.5, 5.5, 7.5, -1.5, -1.5, -1.5 },
-        c.apply(f64, &x, &w, &b, 2, &cols),
+        c.apply(f64, f64, &x, &w, &b, 2, &cols),
     );
 }
 
@@ -127,7 +127,7 @@ test "forward: groups stay independent" {
     var cols: [c.cols_len]f64 = undefined;
     try std.testing.expectEqual(
         [_]f64{ 3, 5, 7, 9, 30, 50, 70, 90 },
-        c.forward(f64, &x, &w, &b, 1, &cols),
+        c.forward(f64, f64, &x, &w, &b, 1, &cols),
     );
 }
 
@@ -148,7 +148,7 @@ test "forward: every group uses the same filter when shared" {
     var cols: [c.cols_len]f64 = undefined;
     try std.testing.expectEqual(
         [_]f64{ -1, -1, -1, -1, -1, -1 },
-        c.forward(f64, &x, &w, &b, 1, &cols),
+        c.forward(f64, f64, &x, &w, &b, 1, &cols),
     );
 }
 
@@ -177,7 +177,7 @@ test "forward: a grouped weight gives every group its own filter" {
     // channel 0: x[p] - x[p+1] = [-1, -1, -1]; channel 1: 2*[30, 50, 70]
     try std.testing.expectEqual(
         [_]f64{ -1, -1, -1, 60, 100, 140 },
-        c.forward(f64, &x, &w, &b, 2, &cols),
+        c.forward(f64, f64, &x, &w, &b, 2, &cols),
     );
 }
 
@@ -214,7 +214,7 @@ test "groups: groups == channel_in == channel_out is depthwise" {
     // channel 0 diagonal: 1+5, 2+6, 4+8, 5+9; channel 1 sums four ones.
     try std.testing.expectEqual(
         [_]f64{ 6, 8, 12, 14, 4, 4, 4, 4 },
-        c.forward(f64, &x, &w, &b, 2, &cols),
+        c.forward(f64, f64, &x, &w, &b, 2, &cols),
     );
 }
 
@@ -226,8 +226,8 @@ test "apply: f32 weight is widened lane-exactly" {
     // both weights are exactly representable in f32, so the paths must agree exactly
     var cols: [plain.cols_len]f64 = undefined;
     try std.testing.expectEqual(
-        plain.apply(f64, &x, &w64, &b, 1, &cols),
-        plain.apply(f32, &x, &w32, &b, 1, &cols),
+        plain.apply(f64, f64, &x, &w64, &b, 1, &cols),
+        plain.apply(f64, f32, &x, &w32, &b, 1, &cols),
     );
 }
 
@@ -253,8 +253,8 @@ test "2d: a unit height axis reproduces the 1-D result exactly" {
     var cols1: [c1.cols_len]f64 = undefined;
     var cols2: [c2.cols_len]f64 = undefined;
     try std.testing.expectEqual(
-        c1.forward(f64, &x, &w, &b, 2, &cols1),
-        c2.forward(f64, &x, &w, &b, 2, &cols2),
+        c1.forward(f64, f64, &x, &w, &b, 2, &cols1),
+        c2.forward(f64, f64, &x, &w, &b, 2, &cols2),
     );
 }
 
@@ -274,7 +274,7 @@ test "2d: the window walk is per axis (h outer, w inner)" {
     // 1..12 row-major over (h, w)
     const x = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     var cols: [c.cols_len]f64 = undefined;
-    c.im2col(&x, &cols);
+    c.im2col(f64, &x, &cols);
     // p=0 is the top-left 2x2 patch: (1,2,5,6); p=1 shifts one column: (2,3,6,7)
     try std.testing.expectEqual([_]f64{ 1, 2, 5, 6 }, cols[0..4].*);
     try std.testing.expectEqual([_]f64{ 2, 3, 6, 7 }, cols[4..8].*);
@@ -284,7 +284,7 @@ test "2d: the window walk is per axis (h outer, w inner)" {
     // an all-ones kernel sums its patch: 1+2+5+6 = 14, then 18, 22 per row
     const w = [_]f64{ 1, 1, 1, 1 };
     const b = [_]f64{0.0};
-    try std.testing.expectEqual([_]f64{ 14, 18, 22, 30, 34, 38 }, c.apply(f64, &x, &w, &b, 1, &cols));
+    try std.testing.expectEqual([_]f64{ 14, 18, 22, 30, 34, 38 }, c.apply(f64, f64, &x, &w, &b, 1, &cols));
 }
 
 test "2d: padding zeroes the border patches" {
@@ -304,7 +304,7 @@ test "2d: padding zeroes the border patches" {
     // corner sees 4, edge sees 6, centre sees 9
     try std.testing.expectEqual(
         [_]f64{ 4, 6, 4, 6, 9, 6, 4, 6, 4 },
-        c.apply(f64, &x, &w, &b, 1, &cols),
+        c.apply(f64, f64, &x, &w, &b, 1, &cols),
     );
 }
 
@@ -334,5 +334,5 @@ test "2d: stride and dilation act per axis" {
     const b = [_]f64{0.0};
     var cols: [dilated.cols_len]f64 = undefined;
     // taps at (p, p+2): 1+30, 2+40, 3+50
-    try std.testing.expectEqual([_]f64{ 31, 42, 53 }, dilated.apply(f64, &x, &w, &b, 1, &cols));
+    try std.testing.expectEqual([_]f64{ 31, 42, 53 }, dilated.apply(f64, f64, &x, &w, &b, 1, &cols));
 }

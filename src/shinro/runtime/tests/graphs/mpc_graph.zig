@@ -122,6 +122,8 @@ pub const nodes = [_]Node{
 };
 pub const Compute = enum { f64, f32, f16, bf16, i8 };
 pub const act: Compute = .f64;
+pub const Ws = enum { f64, f32, f16 };
+pub const ws: Ws = .f64;
 pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };
 pub const qtag = [_]QTag{.f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64,};
 pub const scale_of = [_]f64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,};
