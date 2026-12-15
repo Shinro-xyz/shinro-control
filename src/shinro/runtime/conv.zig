@@ -41,6 +41,14 @@
 const std = @import("std");
 const la = @import("linalg.zig");
 
+/// Output channels one patch's quantization must be shared across before the
+/// integer interior repays its two-pass prologue. `quantizeInto` scans for the
+/// peak and then emits the codes — two passes — while the interior multiplies
+/// roughly 3.47x faster than the f64 sweep, so the break-even is
+/// `2 + n/3.47 < n`, i.e. 3 columns; 4 carries the margin. A depthwise conv has
+/// `cout_s == 1` by construction and can never reach it.
+const I8_MIN_COUT: usize = 4;
+
 /// Geometry for `Conv1d` — the 1-D spelling of `Conv2dConfig`, translated by
 /// `Conv1d` at the bottom of this file. `channel_in`/`channel_out` are totals; the
 /// kernel works one group at a time (`cin_s`/`cout_s`).
@@ -260,7 +268,12 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             }
             im2col(x, cols);
             const K = la.codecOf(C);
-            if (comptime K.int8) {
+            // An integer interior repays a two-pass prologue over the patch only
+            // when the channel loop is there to share it and the patch can fill
+            // a lane group. Both conditions are comptime, so a conv that fails
+            // either one compiles to the f64 sweep and nothing else.
+            const int8_pays = K.int8 and patch_len >= la.I8_MIN_K and cout_s >= I8_MIN_COUT;
+            if (int8_pays) {
                 // Position outer, channel inner: one quantization per patch. The
                 // f64/narrow paths below are untouched, so a graph that does not
                 // compute in integers compiles to the kernels it always did.
@@ -276,13 +289,17 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                 }
                 return;
             }
+            // A codec whose integer interior cannot pay still has integer
+            // weights, and must contract them in f64 rather than requantize a
+            // patch that has no channel loop to share it (the depthwise case).
+            const CF = if (K.int8) la.withAct(C, .f64) else C;
             for (0..cout_s) |o| {
                 const wrow = w[o * patch_len ..][0..patch_len];
                 const bias = if (bias_len == 1) b[0] else b[o];
                 for (0..spatial_out) |j| {
                     dst[o * spatial_out + j] = la.dot(
                         patch_len,
-                        C,
+                        CF,
                         cols[j * patch_len ..][0..patch_len],
                         wrow,
                     ) + bias;

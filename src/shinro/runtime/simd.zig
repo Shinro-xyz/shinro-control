@@ -23,3 +23,11 @@ pub const SIMD_MIN_K = @max(2 * SIMD_VL, 8);
 /// and a full SSE register, so the same width is right on both targets the VM
 /// ships to; a wider group would be split by the backend anyway.
 pub const I8_VL = 16;
+
+/// Contraction length below which the integer interior cannot pay for itself.
+/// `quantizeInto` makes two passes over the activation (find the peak, then the
+/// codes) before the first MAC, and a 16-lane body runs at most twice in this
+/// window. Under the floor the f64 sweep over *decoded* weights is cheaper even
+/// though it reads 8 bytes an element — that is the depthwise-conv case, whose
+/// contraction is 9 taps.
+pub const I8_MIN_K = 2 * I8_VL;

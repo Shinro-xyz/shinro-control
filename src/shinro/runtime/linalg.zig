@@ -84,6 +84,8 @@ pub const U8A = quant.U8A;
 // per-channel loop; exported for the same single-import reason as the codecs.
 pub const quantizeInto = quant.quantizeInto;
 pub const dotInt = quant.dotInt;
+pub const withAct = quant.withAct;
+pub const I8_MIN_K = simd.I8_MIN_K;
 
 // ─── weight storage encodings (quantization) ─────────────────────────────
 //
@@ -547,7 +549,14 @@ fn dotCore(comptime len: usize, comptime K: type, a: []align(1) const f64, b: []
 /// additionally subtracts `zero * Σ a`, which is why this form also sums `a`.
 pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
     const K = codecOf(C);
-    if (comptime K.int8) {
+    // The integer interior pays a two-pass prologue over the activation (find
+    // the peak, then the codes) before its first MAC, and a 16-lane body cannot
+    // fill below `I8_MIN_K`. Under the floor the f64 sweep over *decoded*
+    // weights wins even at 8 bytes an element. `gemmInto` and conv amortize one
+    // quantization over their output columns, so they hoist the interior
+    // themselves and are not bound by this — but they still use it for a
+    // contraction too short to pay at all.
+    if (comptime K.int8 and len >= I8_MIN_K) {
         var qa: [len]i8 = undefined;
         const a_scale = quant.quantizeInto(&qa, a);
         return K.finishInt(quant.dotInt(len, &qa, b), a_scale);
