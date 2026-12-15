@@ -363,7 +363,7 @@ pub fn codecR(comptime C: type) type {
 /// can clip and no calibration data or config knob is needed. Symmetric also
 /// means `sum a·w` needs no activation-zero-point correction at finish time.
 /// A zero row gets scale 1.0; its codes are all zero, so the scale is moot.
-pub fn quantizeInto(dst: []i8, a: []align(1) const f64) f64 {
+pub fn quantizeInto(comptime T: type, dst: []i8, a: []align(1) const T) f64 {
     var peak: f64 = 0.0;
     for (a) |v| peak = @max(peak, @abs(v));
     const s: f64 = if (peak > 0.0 and std.math.isFinite(peak)) peak / 127.0 else 1.0;
@@ -434,7 +434,7 @@ pub inline fn widenActVec(comptime K: type, v: @Vector(SIMD_VL, K.ActT)) @Vector
 /// bf16 rounds here rather than at encode time (there is no bf16 activation
 /// blob): round-to-nearest-even on f32's low 16 mantissa bits, the same rule the
 /// emitter uses for bf16 weights.
-pub fn castInto(comptime K: type, dst: []K.ActT, a: []align(1) const f64) void {
+pub fn castInto(comptime T: type, comptime K: type, dst: []K.ActT, a: []align(1) const T) void {
     switch (comptime K.act) {
         .f32, .f16 => for (a, 0..) |v, i| {
             dst[i] = @floatCast(v);
@@ -453,7 +453,7 @@ pub fn castInto(comptime K: type, dst: []K.ActT, a: []align(1) const f64) void {
 /// Unlike the f64 path, a f32 accumulator makes the result depend on the
 /// summation order — that is the price of the wider lanes, and the reason the
 /// integer interior (exact) is the only one that stays bit-reproducible.
-pub fn dotNarrow(comptime len: usize, comptime K: type, qa: []const K.ActT, b: []align(1) const K.W) K.A {
+pub fn dotNarrow(comptime len: usize, comptime K: type, qa: []align(1) const K.ActT, b: []align(1) const K.W) K.A {
     if (len < SIMD_MIN_K or SIMD_VL <= 1) {
         var s: K.A = 0.0;
         for (0..len) |p| s += widenAct(K, qa[p]) * K.decode(b[p]);

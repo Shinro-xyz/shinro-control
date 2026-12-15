@@ -110,17 +110,17 @@ pub const I8_MIN_K = simd.I8_MIN_K;
 /// serial order as the scalar loop, so no reassociation is introduced — only
 /// the mul+add fusion differs, matching `dot`. `n < SIMD_VL` (and a target with
 /// no vector width) stays scalar, so small shapes are bit-identical everywhere.
-fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []align(1) const f64, b: []align(1) const f64, out: []f64) void {
+fn rowMatVec(comptime T: type, comptime k: usize, comptime n: usize, a_row: []align(1) const T, b: []align(1) const T, out: []T) void {
     if (SIMD_VL <= 1 or n < SIMD_VL) {
         for (0..n) |j| {
-            var s: f64 = 0.0;
+            var s: T = 0.0;
             for (0..k) |p| s += a_row[p] * b[p * n + j];
             out[j] = s;
         }
         return;
     }
 
-    const V = @Vector(SIMD_VL, f64);
+    const V = @Vector(SIMD_VL, T);
     const n_full = n - (n % SIMD_VL); // columns covered by whole vectors
     var j0: usize = 0;
     while (j0 < n_full) : (j0 += SIMD_VL) {
@@ -133,7 +133,7 @@ fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []align(1) const f64, 
     }
     // Remaining columns stay scalar.
     for (n_full..n) |j| {
-        var s: f64 = 0.0;
+        var s: T = 0.0;
         for (0..k) |p| s += a_row[p] * b[p * n + j];
         out[j] = s;
     }
@@ -154,9 +154,9 @@ fn rowMatVec(comptime k: usize, comptime n: usize, a_row: []align(1) const f64, 
 ///
 /// Returns:
 ///     The flat `m*n` row-major result.
-pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const f64, b: []align(1) const f64) [m * n]f64 {
-    var out: [m * n]f64 = undefined;
-    matmulInto(&out, m, k, n, a, b);
+pub fn matmul(comptime T: type, comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const T, b: []align(1) const T) [m * n]T {
+    var out: [m * n]T = undefined;
+    matmulInto(T, &out, m, k, n, a, b);
     return out;
 }
 
@@ -173,8 +173,8 @@ pub fn matmul(comptime m: usize, comptime k: usize, comptime n: usize, a: []alig
 /// live-interval allocator shares bytes only between buffers whose intervals are
 /// disjoint, and a node's inputs are live *at* the node, so its output slot can
 /// never overlap them.
-pub fn matmulInto(dst: []f64, comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const f64, b: []align(1) const f64) void {
-    for (0..m) |i| rowMatVec(k, n, a[i * k ..][0..k], b, dst[i * n ..][0..n]);
+pub fn matmulInto(comptime T: type, dst: []T, comptime m: usize, comptime k: usize, comptime n: usize, a: []align(1) const T, b: []align(1) const T) void {
+    for (0..m) |i| rowMatVec(T, k, n, a[i * k ..][0..k], b, dst[i * n ..][0..n]);
 }
 
 /// Matrix-vector multiply: (m, k) @ (k,) -> (m,), flat output.
@@ -196,31 +196,38 @@ pub fn matmulInto(dst: []f64, comptime m: usize, comptime k: usize, comptime n: 
 /// output element is a vector `dot`. This is the recurrent cells' hot path
 /// (`x·Wᵀ` and `h·Rᵀ`), where `k` is the input/hidden width — far above
 /// `SIMD_MIN_K`.
-pub fn matvec(comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const f64) [m]f64 {
-    var out: [m]f64 = undefined;
-    matvecInto(&out, m, k, C, a, v);
+pub fn matvec(comptime T: type, comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const T) [m]T {
+    var out: [m]T = undefined;
+    matvecInto(T, &out, m, k, C, a, v);
     return out;
 }
 
 /// [`matvec`] writing into caller-owned `dst`; see [`matmulInto`] for why.
-pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const f64) void {
+pub fn matvecInto(comptime T: type, dst: []T, comptime m: usize, comptime k: usize, comptime C: type, a: []align(1) const WElem(C), v: []align(1) const T) void {
     const K = codecOf(C);
     if (comptime K.int8) {
         // Quantize the activation ONCE for the whole matrix. Going through `dot`
         // per row would re-quantize `v` m times, which for a recurrent cell is
         // `3H` times — it doubles the work and eats the entire speedup.
         var qv: [k]i8 = undefined;
-        const v_scale = quant.quantizeInto(&qv, v);
-        for (0..m) |i| dst[i] = K.finishInt(quant.dotInt(k, &qv, a[i * k ..][0..k]), v_scale);
+        const v_scale = quant.quantizeInto(T, &qv, v);
+        for (0..m) |i| dst[i] = @floatCast(K.finishInt(quant.dotInt(k, &qv, a[i * k ..][0..k]), v_scale));
         return;
     }
     if (comptime K.narrow_act) {
+        if (comptime T == K.ActT) {
+            // The workspace already holds the compute element, so the row is
+            // contracted in place. This branch is the round-trip the narrow
+            // workspace removes; staging a copy here would put it straight back.
+            for (0..m) |i| dst[i] = @floatCast(quant.dotNarrow(k, K, v, a[i * k ..][0..k]));
+            return;
+        }
         var qv: [k]K.ActT = undefined;
-        quant.castInto(K, &qv, v);
+        quant.castInto(T, K, &qv, v);
         for (0..m) |i| dst[i] = @floatCast(quant.dotNarrow(k, K, &qv, a[i * k ..][0..k]));
         return;
     }
-    for (0..m) |i| dst[i] = dot(k, C, v, a[i * k ..][0..k]);
+    for (0..m) |i| dst[i] = @floatCast(dot(T, k, C, v, a[i * k ..][0..k]));
 }
 
 /// Vector-matrix multiply: (k,) @ (k, n) -> (n,), flat output.
@@ -240,15 +247,15 @@ pub fn matvecInto(dst: []f64, comptime m: usize, comptime k: usize, comptime C: 
 ///
 /// The single row of a row-major product, routed through the shared SIMD
 /// `rowMatVec` sweep (`n` is the vectorized axis).
-pub fn vecmat(comptime k: usize, comptime n: usize, v: []align(1) const f64, b: []align(1) const f64) [n]f64 {
-    var out: [n]f64 = undefined;
-    vecmatInto(&out, k, n, v, b);
+pub fn vecmat(comptime T: type, comptime k: usize, comptime n: usize, v: []align(1) const T, b: []align(1) const T) [n]T {
+    var out: [n]T = undefined;
+    vecmatInto(T, &out, k, n, v, b);
     return out;
 }
 
 /// [`vecmat`] writing into caller-owned `dst`; see [`matmulInto`] for why.
-pub fn vecmatInto(dst: []f64, comptime k: usize, comptime n: usize, v: []align(1) const f64, b: []align(1) const f64) void {
-    rowMatVec(k, n, v, b, dst);
+pub fn vecmatInto(comptime T: type, dst: []T, comptime k: usize, comptime n: usize, v: []align(1) const T, b: []align(1) const T) void {
+    rowMatVec(T, k, n, v, b, dst);
 }
 
 /// Gauss-Jordan inverse with partial pivoting, flat output.
@@ -384,7 +391,7 @@ pub fn matrix_power (comptime n:usize, a:[]align(1) const f64, comptime p: usize
 
     // completing the matrix power mults
     for (0..p) |_| {
-        result= matmul(n, n, n, &result, a);
+        result= matmul(f64, n, n, n, &result, a);
     }
     return result;
 }
@@ -496,26 +503,30 @@ pub fn onehotInto (comptime T: type, dst: []T, comptime depth: usize, idx:usize)
 /// Same lane splitting and tail as [`dot`], so `sum(a)` and `Σ a·q` reduce in a
 /// consistent order and the correction does not inherit a second, different
 /// associativity than the product it corrects.
-fn sumVec(comptime len: usize, a: []align(1) const f64) f64 {
-    if (len < SIMD_MIN_K or SIMD_VL <= 1) {
-        var s: f64 = 0.0;
-        for (0..len) |p| s += a[p];
+fn sumVec(comptime T: type, comptime len: usize, a: []align(1) const T) f64 {
+    // The SIMD sweep is the f64 form; below it the correction is summed in f64
+    // scalar. Either way the result feeds `K.finish`, an accumulator, so the
+    // width of `Σa` never follows the width of the elements being summed —
+    // widening one element at a time is cheaper than narrowing the sum.
+    if (comptime T == f64 and len >= SIMD_MIN_K and SIMD_VL > 1) {
+        var acc: @Vector(SIMD_VL, f64) = @splat(0.0);
+        var p: usize = 0;
+        while (p + SIMD_VL <= len) : (p += SIMD_VL) {
+            acc += @as(@Vector(SIMD_VL, f64), a[p..][0..SIMD_VL].*);
+        }
+        var s: f64 = @reduce(.Add, acc);
+        while (p < len) : (p += 1) s += a[p];
         return s;
     }
-    var acc: @Vector(SIMD_VL, f64) = @splat(0.0);
-    var p: usize = 0;
-    while (p + SIMD_VL <= len) : (p += SIMD_VL) {
-        acc += @as(@Vector(SIMD_VL, f64), a[p..][0..SIMD_VL].*);
-    }
-    var s: f64 = @reduce(.Add, acc);
-    while (p < len) : (p += 1) s += a[p];
+    var s: f64 = 0.0;
+    for (0..len) |p| s += a[p];
     return s;
 }
 
 /// The contraction itself: `Σ a·q`, undequantized. [`dot`] is the
 /// self-contained form; `gemmInto` calls this directly so it can hoist one
 /// activation sum across all `n` output columns of a row.
-fn dotCore(comptime len: usize, comptime K: type, a: []align(1) const f64, b: []align(1) const K.W) K.A {
+fn dotCore(comptime T: type, comptime len: usize, comptime K: type, a: []align(1) const T, b: []align(1) const K.W) K.A {
     if (len < SIMD_MIN_K or SIMD_VL <= 1) {
         var s: K.A = 0.0;
         for (0..len) |p| s += quant.narrowF64(K.A, a[p]) * K.decode(b[p]);
@@ -524,10 +535,10 @@ fn dotCore(comptime len: usize, comptime K: type, a: []align(1) const f64, b: []
     var acc: @Vector(SIMD_VL, K.A) = @splat(0.0);
     var p: usize = 0;
     while (p + SIMD_VL <= len) : (p += SIMD_VL) {
-        const av: @Vector(SIMD_VL, K.A) = if (comptime K.A == f64)
+        const av: @Vector(SIMD_VL, K.A) = if (comptime T == K.A)
             a[p..][0..SIMD_VL].*
         else
-            @floatCast(@as(@Vector(SIMD_VL, f64), a[p..][0..SIMD_VL].*));
+            @floatCast(@as(@Vector(SIMD_VL, T), a[p..][0..SIMD_VL].*));
         const bv: @Vector(SIMD_VL, K.A) = K.decodeVec(b[p..][0..SIMD_VL].*);
         acc = @mulAdd(@Vector(SIMD_VL, K.A), av, bv, acc);
     }
@@ -547,7 +558,7 @@ fn dotCore(comptime len: usize, comptime K: type, a: []align(1) const f64, b: []
 /// dequantization is applied once to the contraction result rather than to every
 /// element — the same `scale * Σ a·q` the reference computes. An affine codec
 /// additionally subtracts `zero * Σ a`, which is why this form also sums `a`.
-pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []align(1) const WElem(C)) f64 {
+pub fn dot(comptime T: type, comptime len: usize, comptime C: type, a: []align(1) const T, b: []align(1) const WElem(C)) f64 {
     const K = codecOf(C);
     // The integer interior pays a two-pass prologue over the activation (find
     // the peak, then the codes) before its first MAC, and a 16-lane body cannot
@@ -558,16 +569,22 @@ pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []
     // contraction too short to pay at all.
     if (comptime K.int8 and len >= I8_MIN_K) {
         var qa: [len]i8 = undefined;
-        const a_scale = quant.quantizeInto(&qa, a);
+        const a_scale = quant.quantizeInto(T, &qa, a);
         return K.finishInt(quant.dotInt(len, &qa, b), a_scale);
     }
     if (comptime K.narrow_act) {
+        if (comptime T == K.ActT) {
+            // The activation is already in the compute element, so contract it
+            // where it lies. This is the conversion pair the narrow workspace
+            // deletes; leaving the staging copy would keep the round-trip.
+            return @floatCast(quant.dotNarrow(len, K, a, b));
+        }
         var qa: [len]K.ActT = undefined;
-        quant.castInto(K, &qa, a);
+        quant.castInto(T, K, &qa, a);
         return @floatCast(quant.dotNarrow(len, K, &qa, b));
     }
-    const a_sum: K.A = if (K.affine) quant.narrowF64(K.A, sumVec(len, a)) else 0.0;
-    return @floatCast(K.finish(dotCore(len, K, a, b), a_sum));
+    const a_sum: K.A = if (K.affine) quant.narrowF64(K.A, sumVec(T, len, a)) else 0.0;
+    return @floatCast(K.finish(dotCore(T, len, K, a, b), a_sum));
 }
 
 /// Fused dense layer: `out = alpha * (A @ B') + beta * C`, flat row-major.
@@ -583,15 +600,16 @@ pub fn dot(comptime len: usize, comptime C: type, a: []align(1) const f64, b: []
 /// policy's matmuls are: an ONNX `nn.Linear` export is transB, and a policy
 /// runs at m = 1.
 pub fn gemm (
+     comptime T: type,
      comptime m: usize,comptime k: usize,comptime n: usize,comptime alpha:f64,comptime beta:f64,comptime transB: bool,
      comptime C: type,
-     a:[]align(1) const f64,
+     a:[]align(1) const T,
      b:[]align(1) const WElem(C),
-     c:[]align(1) const f64,
+     c:[]align(1) const T,
      comptime c_len:usize
- ) [m*n]f64 {
-     var out: [m*n]f64 = undefined;
-     gemmInto(&out, m, k, n, alpha, beta, transB, C, a, b, c, c_len);
+ ) [m*n]T {
+     var out: [m*n]T = undefined;
+     gemmInto(T, &out, m, k, n, alpha, beta, transB, C, a, b, c, c_len);
      return out;
  }
 
@@ -604,12 +622,13 @@ pub fn gemm (
 /// calls the by-value `gemm`, because its destination layout is channel-major —
 /// that is the separate `forwardInto`/`applyInto` change.
 pub fn gemmInto (
-     dst: []f64,
+     comptime T: type,
+     dst: []T,
      comptime m: usize,comptime k: usize,comptime n: usize,comptime alpha:f64,comptime beta:f64,comptime transB: bool,
      comptime C: type,
-     a:[]align(1) const f64,
+     a:[]align(1) const T,
      b:[]align(1) const WElem(C),
-     c:[]align(1) const f64,
+     c:[]align(1) const T,
      comptime c_len:usize
  ) void {
      const K = codecOf(C);
@@ -621,20 +640,40 @@ pub fn gemmInto (
          }
          for (0..m) |i| {
              var qa: [k]i8 = undefined;
-             const a_scale = quant.quantizeInto(&qa, a[i * k ..][0..k]);
+             const a_scale = quant.quantizeInto(T, &qa, a[i * k ..][0..k]);
              for (0..n) |j| {
                  const s = K.finishInt(quant.dotInt(k, &qa, b[j * k ..][0..k]), a_scale);
-                 const cj = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
-                 dst[i * n + j] = alpha * s + beta * cj;
+                 const cj: f64 = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
+                 dst[i * n + j] = @floatCast(alpha * s + beta * cj);
              }
          }
      } else if (comptime K.narrow_act) {
+         if (comptime T == K.ActT) {
+             // The workspace holds the compute element already: contract each row
+             // in place instead of staging a copy. Without this branch the
+             // narrow workspace still pays one round-trip per contraction.
+             for (0..m) |i| {
+                 const a_row = a[i * k ..][0..k];
+                 for (0..n) |j| {
+                     const s: f64 = @floatCast(if (transB)
+                         quant.dotNarrow(k, K, a_row, b[j * k ..][0..k])
+                     else blk: {
+                         var t: K.A = 0.0;
+                         for (0..k) |p| t += quant.widenAct(K, a_row[p]) * K.decode(b[p * n + j]);
+                         break :blk t;
+                     });
+                     const cj: f64 = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
+                     dst[i * n + j] = @floatCast(alpha * s + beta * cj);
+                 }
+             }
+             return;
+         }
          for (0..m) |i| {
              const a_row = a[i * k ..][0..k];
              // Round the row once, not once per output column — the same hoist
              // the integer interior needs, for the same reason.
              var qa: [k]K.ActT = undefined;
-             quant.castInto(K, &qa, a_row);
+             quant.castInto(T, K, &qa, a_row);
              for (0..n) |j| {
                  const s: f64 = @floatCast(if (transB)
                      quant.dotNarrow(k, K, &qa, b[j * k ..][0..k])
@@ -643,8 +682,8 @@ pub fn gemmInto (
                      for (0..k) |p| t += quant.widenAct(K, qa[p]) * K.decode(b[p * n + j]);
                      break :blk t;
                  });
-                 const cj = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
-                 dst[i * n + j] = alpha * s + beta * cj;
+                 const cj: f64 = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
+                 dst[i * n + j] = @floatCast(alpha * s + beta * cj);
              }
          }
      } else for (0..m) |i| {
@@ -653,10 +692,10 @@ pub fn gemmInto (
          // output column, so it is computed once per row instead of once per
          // (row, column) — the affine codec would otherwise double the flops of
          // an m=1 policy matmul.
-         const a_sum: K.A = if (K.affine) quant.narrowF64(K.A, sumVec(k, a_row)) else 0.0;
+         const a_sum: K.A = if (K.affine) quant.narrowF64(K.A, sumVec(T, k, a_row)) else 0.0;
          for (0..n) |j| {
              const s: f64 = @floatCast(if (transB)
-                 K.finish(dotCore(k, K, a_row, b[j * k ..][0..k]), a_sum)
+                 K.finish(dotCore(T, k, K, a_row, b[j * k ..][0..k]), a_sum)
              else blk: {
                  // transB=false walks B with stride n (column-major over a
                  // row-major weight), so the contraction is not contiguous and
@@ -666,8 +705,8 @@ pub fn gemmInto (
                  for (0..k) |p| t += quant.narrowF64(K.A, a_row[p]) * K.decode(b[p * n + j]);
                  break :blk K.finish(t, a_sum);
              });
-             const cj= if (c_len==1) c[0] else if (c_len==n) c[j] else c[i*n+j];
-             dst[i*n+j]= alpha*s+beta*cj;
+             const cj: f64 = if (c_len==1) c[0] else if (c_len==n) c[j] else c[i*n+j];
+             dst[i*n+j]= @floatCast(alpha*s+beta*cj);
          }
      }
  }
@@ -831,8 +870,8 @@ pub fn lstm_cell(
 ) [2 * H]f64 {
     const KW = codecW(C);
     const KR = codecR(C);
-    const gx = matvec(4 * H, I, KW, w, x); // x·Wᵀ
-    const gh = matvec(4 * H, H, KR, r, h_prev); // h·Rᵀ
+    const gx = matvec(f64, 4 * H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(f64, 4 * H, H, KR, r, h_prev); // h·Rᵀ
 
     var out: [2 * H]f64 = undefined;
     for (0..H) |j| {
@@ -879,8 +918,8 @@ pub fn gru_cell(
 ) [H]f64 {
     const KW = codecW(C);
     const KR = codecR(C);
-    const gx = matvec(3 * H, I, KW, w, x); // x·Wᵀ
-    const gh = matvec(3 * H, H, KR, r, h_prev); // h·Rᵀ
+    const gx = matvec(f64, 3 * H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(f64, 3 * H, H, KR, r, h_prev); // h·Rᵀ
 
     var z: [H]f64 = undefined;
     var r_g: [H]f64 = undefined;
@@ -938,8 +977,8 @@ pub fn rnn_cell(
 ) [H]f64 {
     const KW = codecW(C);
     const KR = codecR(C);
-    const gx = matvec(H, I, KW, w, x); // x·Wᵀ
-    const gh = matvec(H, H, KR, r, h_prev); // h·Rᵀ
+    const gx = matvec(f64, H, I, KW, w, x); // x·Wᵀ
+    const gh = matvec(f64, H, H, KR, r, h_prev); // h·Rᵀ
     var out: [H]f64 = undefined;
     for (0..H) |j| out[j] = std.math.tanh(gx[j] + gh[j] + b[j] + b[H + j]);
     return out;
@@ -1175,7 +1214,7 @@ pub fn attention(
             // runs over contiguous head_dim floats, so it routes through the
             // SIMD `dot` for a policy-sized head width (>= SIMD_MIN_K).
             for (0..seq_len) |j| {
-                p[j] = scale * dot(head_dim, F64, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]);
+                p[j] = scale * dot(f64, head_dim, F64, q[i * w + off ..][0..head_dim], k[j * w + off ..][0..head_dim]);
             }
             // The existing softmax kernel, one row — no second implementation to
             // keep in step. The call's result location is `pr`, so the returned
