@@ -119,6 +119,81 @@ def test_load_scenario_rejects_unknown_solver(tmp_path):
         load_scenario(str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nsolver = "bogus"\n')))
 
 
+# --- [compile].workspace: the knobs that must never be silently accepted ------
+#
+# A value the emitter cannot bake has to fail HERE, at scenario load, rather than
+# at the bake or — worse — compile into an artifact whose arithmetic nobody chose.
+# Each refusal also has to *explain itself*: "expected one of f64, f32, f16" on
+# its own would tell the next reader that i8 is a typo, when in fact it is
+# refused on purpose (a per-tick activation scale cannot ride in a comptime type).
+
+
+def test_load_scenario_rejects_bf16_workspace_with_the_reason(tmp_path):
+    """bf16 is refused because Zig has no bf16 type — say so, do not just reject."""
+    with pytest.raises(ValueError, match=r"workspace 'bf16'.*refused.*bf16 type"):
+        load_scenario(str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nworkspace = "bf16"\n')))
+
+
+def test_load_scenario_rejects_i8_workspace_with_the_reason(tmp_path):
+    """i8 is refused because a per-tick activation scale cannot ride a comptime type."""
+    with pytest.raises(ValueError, match=r"workspace 'i8'.*scale.*comptime type"):
+        load_scenario(str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nworkspace = "i8"\n')))
+
+
+def test_load_scenario_requires_oracle_tol_for_a_narrow_workspace(tmp_path):
+    """A narrowing workspace makes the artifact disagree with the f64 interpreter
+    on purpose, so the drift must be stated rather than inherited. Without this
+    the build would silently inherit a tier default tuned for a non-narrowing
+    artifact — and a workspace rounds *every* elementwise op, so the drift
+    compounds graph-wide and can exceed any of the per-knob figures."""
+    with pytest.raises(ValueError, match=r"workspace narrows.*'oracle_tol' is required"):
+        load_scenario(str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nworkspace = "f32"\n')))
+
+
+def test_load_scenario_accepts_a_narrow_workspace_once_the_drift_is_stated(tmp_path):
+    """The refusal above is about the unstated drift, not about narrowing."""
+    spec = load_scenario(
+        str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nworkspace = "f32"\noracle_tol = 1e-3\n'))
+    )
+    assert spec["compile"]["workspace"] == "f32"
+    assert spec["compile"]["oracle_tol"] == pytest.approx(1e-3)
+
+
+def test_load_scenario_refuses_a_compute_that_round_trips_against_the_workspace(tmp_path):
+    """workspace=f32 with compute=f64 would round every contraction f32->f64->f32,
+    paying exactly the round-trip the narrow buffer exists to remove. Refused as
+    a pair rather than overridden silently — the user asked for narrow math, so
+    the build must not quietly give them wide contractions."""
+    with pytest.raises(ValueError, match=r"forces\s*compute = 'f32'"):
+        load_scenario(
+            str(
+                _scenario_toml(
+                    tmp_path,
+                    '[compile]\nn_x = 3\nn_u = 3\nworkspace = "f32"\ncompute = "f64"\noracle_tol = 1e-3\n',
+                )
+            )
+        )
+
+
+def test_load_scenario_lets_an_absent_compute_inherit_the_workspace(tmp_path):
+    """No compute key means the contraction multiplies in the workspace element —
+    the intended pairing, and the only narrow-workspace build that needs no
+    second knob."""
+    spec = load_scenario(
+        str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nworkspace = "f32"\noracle_tol = 1e-3\n'))
+    )
+    assert spec["compile"]["compute"] is None
+
+
+def test_load_scenario_needs_no_oracle_tol_for_the_f64_workspace(tmp_path):
+    """The f64 workspace does not narrow anything, so it must NOT start demanding
+    a tolerance — otherwise every existing scenario in the repo would break."""
+    spec = load_scenario(str(_scenario_toml(tmp_path, '[compile]\nn_x = 3\nn_u = 3\nworkspace = "f64"\n')))
+    assert spec["compile"]["workspace"] == "f64"
+    assert spec["compile"]["oracle_tol"] is None
+
+
+
 def test_resolve_native_ref_none_when_absent(tmp_path):
     from shinro.scenarios.build import _resolve_native_ref
 
