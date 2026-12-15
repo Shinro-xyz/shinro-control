@@ -335,7 +335,7 @@ def lower_zig(
     lines.append("pub const Ws = enum { f64, f32, f16 };")
     lines.append(f"pub const ws: Ws = .{workspace};")
     lines.append("")
-    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };")
+    lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8, q8c };")
     lines.append("")
     lines.append(
         "pub const qtag = [_]QTag{"
@@ -554,6 +554,22 @@ def _encode_node(
             codes = (_quantize_int8_affine(vals, scales[i], zeros[i]) if tag == "q8a"
                      else _quantize_int8(vals, scales[i]))
             const_blob_q8.extend(int(x) for x in codes)
+            return "cst_q8", off
+        if tag == "q8c":
+            # One step per output channel. The codes are the same blob the other
+            # int8 encodings use; the steps are appended **after** them as raw
+            # little-endian f64, so a per-channel weight stays one blob and the
+            # graph schema needs no table. `lower.zig`'s `chanScalesAt` slices that
+            # tail with an align(1) pointer — byte storage carries no alignment
+            # promise, so it must not claim one.
+            off = len(const_blob_q8)
+            rows = _per_channel_scales(vals, tuple(node.shape))
+            per_row = _quantize_int8_rows(vals, rows)
+            const_blob_q8.extend(int(x) for x in per_row)
+            const_blob_q8.extend(
+                int(x)
+                for x in np.frombuffer(np.asarray(rows, dtype="<f8").tobytes(), dtype=np.int8)
+            )
             return "cst_q8", off
         off = len(const_blob)
         const_blob.extend(vals.tolist())
@@ -913,7 +929,7 @@ def _remove_stale(directory: str, name: str) -> None:
 # purpose — it is a compute policy, not a packing step.
 COMPUTE_DOMAINS = ("f64", "f32", "f16", "bf16", "i8")
 
-WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
+WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8", "q8c")
 
 # The element type of the VM's working buffer. `f64` is the default and emits
 # byte-for-byte the kernel that shipped before the knob existed. `bf16` is
@@ -1094,6 +1110,62 @@ def _quantize_int8_affine(vals: np.ndarray, scale: float, zero: float) -> np.nda
     return np.clip(np.rint(vals / scale + zero), -128, 127).astype(np.int8)
 
 
+def _is_per_channel_weight(
+    node_index: int,
+    node: Node,
+    consumers: dict[int, list[tuple[int, int]]],
+    g: Graph,
+) -> bool:
+    """Whether a constant can take one int8 step per **output channel**.
+
+    A per-channel step is `scales[o]` multiplied into the result for output
+    channel `o`, so the packed weight's axis 0 has to *be* the weight-row axis and
+    the kernel has to be one that loops over it:
+
+    - `conv`, in either layout. With `groups == 1` the shared and grouped blobs are
+      the same matrix; with more groups the blob is `(groups*cout_s, patch_len)`
+      and `conv.zig` slices the step per group (`scales[si*cout_s + o]`), which is
+      exactly the row the code came from.
+    - `gemm` with `transB=True`, where axis 0 is the `n` (output) axis. The other
+      layout puts the output channel on axis 1.
+    - not a recurrent cell: `Cells` reads its W/R through a codec with no scale
+      channel, so a per-channel tag there would be read as per-tensor.
+
+    Everything else keeps the per-tensor blob it would have had.
+    """
+    if not _is_contraction_weight(node_index, node, consumers, g):
+        return False
+    if len(tuple(node.shape)) < 2:
+        return False
+    for ci, _pos in consumers[node_index]:
+        c = g.nodes[ci]
+        if c.op == "gemm" and not c.attrs.get("transB", False):
+            return False
+        if c.op in ("lstm", "gru", "rnn"):
+            return False
+    return True
+
+
+def _per_channel_scales(vals: np.ndarray, shape: tuple[int, ...]) -> list[float]:
+    """One symmetric int8 step per row of axis 0 (one per output channel)."""
+    rows = int(shape[0])
+    if rows <= 0 or vals.size % rows:
+        raise ValueError(
+            f"q8c: {vals.size} values do not split into {rows} output channels"
+        )
+    return [_int8_scale(row) for row in vals.reshape(rows, -1)]
+
+
+def _quantize_int8_rows(vals: np.ndarray, scales: list[float]) -> np.ndarray:
+    """[`_quantize_int8`] row by row, each row against its own step."""
+    rows = len(scales)
+    m = vals.reshape(rows, -1)
+    out = np.empty(m.shape, dtype=np.int8)
+    for r, s in enumerate(scales):
+        out[r] = _quantize_int8(m[r], s)
+    return out.ravel()
+
+
 def _weight_tags(
     g: Graph,
     consumers: dict[int, list[tuple[int, int]]],
@@ -1103,7 +1175,10 @@ def _weight_tags(
 
     Returns ``(tags, scales, zeros)``: ``tags[i]`` is one of ``_WEIGHT_ENCODINGS[1:]`` for
     a const node that gets a narrower blob (absent ⇒ f64), and ``scales[i]`` is the
-    per-tensor dequantization scale (only int8 uses one).
+    per-tensor dequantization scale (only int8 uses one). A ``q8c`` node's
+    ``scales[i]`` stays 1.0 on purpose — its steps are per output channel, so they
+    ride the blob (`_encode_node` writes them) and a second comptime-scale would
+    multiply the result twice.
 
     One rule keeps ``lower.zig`` sound: **eligibility** — only the consumer positions
     the five narrow-weight arms read, so no other arm can meet a non-f64 const.
@@ -1127,6 +1202,8 @@ def _weight_tags(
             continue
         if encoding == "f32":
             eligible = _is_f32_weight(i, n, consumers, g)
+        elif encoding == "q8c":
+            eligible = _is_per_channel_weight(i, n, consumers, g)
         else:
             eligible = _is_contraction_weight(i, n, consumers, g)
         if not eligible:
@@ -1139,4 +1216,8 @@ def _weight_tags(
             scales[i], zeros[i] = _int8_affine(vals)
         elif encoding in ("q8", "q8x8"):
             scales[i] = _int8_scale(vals)
+        elif encoding == "q8c":
+            # One step per output channel; the steps themselves are written into the
+            # blob by `_encode_node`, which is the only place that knows the layout.
+            scales[i] = 1.0
     return tags, scales, zeros

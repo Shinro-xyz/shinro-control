@@ -79,6 +79,8 @@ pub const BF16 = quant.BF16;
 pub const Q8 = quant.Q8;
 pub const Q8A = quant.Q8A;
 pub const Q8x8 = quant.Q8x8;
+/// Per-output-channel int8; the scales ride the weight blob (see `Q8C`).
+pub const Q8C = quant.Q8C;
 pub const U8A = quant.U8A;
 // The two primitives conv.zig needs to hoist a patch's quantization out of the
 // per-channel loop; exported for the same single-import reason as the codecs.
@@ -634,13 +636,11 @@ pub fn gemm (
      comptime c_len:usize
  ) [m*n]T {
      var out: [m*n]T = undefined;
-     gemmInto(T, &out, m, k, n, alpha, beta, transB, C, a, b, c, c_len);
+     gemmInto(T, &out, m, k, n, alpha, beta, transB, C, a, b, c, c_len, &[_]f64{});
      return out;
  }
 
 /// [`gemm`] writing into caller-owned `dst`; see [`matmulInto`] for why.
-///
-/// The `transB`/non-`transB` split is untouched, and the bias still broadcasts
 /// by `c_len` (1 = scalar, `n` = row, else `(m, n)`). `dst` may not alias
 /// `a`/`b`/`c`; the live-interval allocator guarantees it does not (all three
 /// are inputs of this node, hence live at it). Note `conv.zig`'s `apply` still
@@ -654,9 +654,13 @@ pub fn gemmInto (
      a:[]align(1) const T,
      b:[]align(1) const WElem(C),
      c:[]align(1) const T,
-     comptime c_len:usize
+     comptime c_len:usize,
+     scales: []align(1) const f64,
  ) void {
      const K = codecOf(C);
+     // Per-output-channel dequantization: `scales[j]` replaces the single
+     // per-tensor constant `finish` would apply. Empty for every other codec.
+     std.debug.assert(!K.per_channel or scales.len == n);
      if (comptime K.int8) {
          comptime {
              if (!transB)
@@ -688,7 +692,8 @@ pub fn gemmInto (
                          break :blk quant.finishNarrow(K, t, a_row);
                      });
                      const cj: f64 = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
-                     dst[i * n + j] = @floatCast(alpha * s + beta * cj);
+                     const sc: f64 = if (comptime K.per_channel) scales[j] else 1.0;
+                     dst[i * n + j] = @floatCast(alpha * s * sc + beta * cj);
                  }
              }
              return;
@@ -708,7 +713,8 @@ pub fn gemmInto (
                      break :blk t;
                  });
                  const cj: f64 = if (c_len == 1) c[0] else if (c_len == n) c[j] else c[i * n + j];
-                 dst[i * n + j] = @floatCast(alpha * s + beta * cj);
+                 const sc: f64 = if (comptime K.per_channel) scales[j] else 1.0;
+                 dst[i * n + j] = @floatCast(alpha * s * sc + beta * cj);
              }
          }
      } else for (0..m) |i| {
@@ -731,7 +737,8 @@ pub fn gemmInto (
                  break :blk K.finish(t, a_sum);
              });
              const cj: f64 = if (c_len==1) c[0] else if (c_len==n) c[j] else c[i*n+j];
-             dst[i*n+j]= @floatCast(alpha*s+beta*cj);
+             const sc: f64 = if (comptime K.per_channel) scales[j] else 1.0;
+             dst[i*n+j]= @floatCast(alpha*s*sc+beta*cj);
          }
      }
  }

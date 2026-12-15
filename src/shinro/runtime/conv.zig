@@ -40,6 +40,10 @@
 
 const std = @import("std");
 const la = @import("linalg.zig");
+// Re-exported so `tests/conv.zig` can name a codec (`conv.linalg.Q8C`) without
+// importing `linalg` as a second module root — Zig refuses one file as the root
+// of two modules in a single compilation.
+pub const linalg = la;
 
 /// Output channels one patch's quantization must be shared across before the
 /// integer interior repays its two-pass prologue. `quantizeInto` scans for the
@@ -253,7 +257,11 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// `w` is one group's row block: the shared block when `shared`, otherwise
         /// this group's own. The caller decides, because only the row count says
         /// which convention the weight was baked for.
-        pub fn applyInto(
+        /// `scales` is this group's slice of the per-output-channel step, or `[]`
+        /// for every encoding that carries one scale per tensor. It is applied to
+        /// the contraction result, the multiply `finish` would have made with a
+        /// shared constant.
+        fn applyIntoScales(
             comptime T: type,
             comptime C: type,
             x: []align(1) const T,
@@ -262,11 +270,13 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             comptime bias_len: usize,
             cols: *[cols_len]T,
             dst: []T,
+            scales: []align(1) const f64,
         ) void {
             comptime {
                 if (bias_len != 1 and bias_len != cout_s)
                     @compileError("conv: per-sample bias must be (cout_s,) or a scalar");
             }
+            std.debug.assert(!la.codecOf(C).per_channel or scales.len == cout_s);
             im2col(T, x, cols);
             const K = la.codecOf(C);
             // An integer interior repays a two-pass prologue over the patch only
@@ -296,8 +306,11 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             for (0..cout_s) |o| {
                 const wrow = w[o * patch_len ..][0..patch_len];
                 const bias: f64 = if (bias_len == 1) b[0] else b[o];
+                // One scale per filter, not one per tensor: this is the multiply a
+                // per-tensor codec gets from `finish` with its comptime constant.
+                const sc: f64 = if (comptime K.per_channel) scales[o] else 1.0;
                 for (0..spatial_out) |j| {
-                    dst[o * spatial_out + j] = @floatCast(la.dot(
+                    dst[o * spatial_out + j] = @floatCast(sc * la.dot(
                         T,
                         patch_len,
                         CF,
@@ -306,6 +319,27 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     ) + bias);
                 }
             }
+        }
+
+        /// One group's block, for the encodings that carry a single scale per
+        /// tensor. A per-channel codec has no way to receive its scales here, so
+        /// it is refused by name rather than contracting unscaled.
+        pub fn applyInto(
+            comptime T: type,
+            comptime C: type,
+            x: []align(1) const T,
+            w: []align(1) const la.WElem(C),
+            b: []align(1) const T,
+            comptime bias_len: usize,
+            cols: *[cols_len]T,
+            dst: []T,
+        ) void {
+            comptime {
+                if (la.codecOf(C).per_channel)
+                    @compileError("conv: a per-channel codec needs its scales — call " ++
+                        "forwardInto (the VM's .conv arm does)");
+            }
+            applyIntoScales(T, C, x, w, b, bias_len, cols, dst, &[_]f64{});
         }
 
         /// [`applyInto`]'s block returned by value; see the module doc in
@@ -335,6 +369,10 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
         /// the per-group result is never materialised and copied: the old shape
         /// reserved a `cout_s*spatial_out` stack array per group and then copied it
         /// into `out[si*cout_s*spatial_out..]`.
+        /// `scales` carries the per-output-channel dequantization step for a
+        /// `.q8c` weight (`[]` for every other encoding). It multiplies the
+        /// contraction result, which is where `finish` would have applied a
+        /// single per-tensor constant.
         pub fn forwardInto(
             comptime T: type,
             comptime C: type,
@@ -344,11 +382,13 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             comptime bias_len: usize,
             cols: *[cols_len]T,
             dst: []T,
+            scales: []align(1) const f64,
         ) void {
             comptime {
                 if (bias_len != 1 and bias_len != channel_out)
                     @compileError("conv: bias must be (channel_out,) or a scalar");
             }
+            std.debug.assert(!la.codecOf(C).per_channel or scales.len == weight_rows);
             for (0..groups) |si| {
                 const xs: []align(1) const T = x[si * cin_s * spatial_in ..][0 .. cin_s * spatial_in];
                 const bs: []align(1) const T = if (bias_len == 1) b else b[si * cout_s ..][0..cout_s];
@@ -359,7 +399,11 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     w[0 .. cout_s * patch_len]
                 else
                     w[si * cout_s * patch_len ..][0 .. cout_s * patch_len];
-                applyInto(
+                const ss: []align(1) const f64 = if (comptime la.codecOf(C).per_channel)
+                    (if (shared) scales else scales[si * cout_s ..][0..cout_s])
+                else
+                    scales;
+                applyIntoScales(
                     T,
                     C,
                     xs,
@@ -368,6 +412,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
                     if (bias_len == 1) 1 else cout_s,
                     cols,
                     dst[si * cout_s * spatial_out ..],
+                    ss,
                 );
             }
         }
@@ -385,7 +430,7 @@ pub fn Conv2d(comptime cfg: Conv2dConfig) type {
             cols: *[cols_len]T,
         ) [channel_out * spatial_out]T {
             var out: [channel_out * spatial_out]T = undefined;
-            forwardInto(T, C, x, w, b, bias_len, cols, &out);
+            forwardInto(T, C, x, w, b, bias_len, cols, &out, &[_]f64{});
             return out;
         }
     };

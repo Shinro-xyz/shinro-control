@@ -97,7 +97,7 @@ pub const act: Compute = .f16;
 pub const Ws = enum { f64, f32, f16 };
 pub const ws: Ws = .f16;
 
-pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };
+pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8, q8c };
 
 pub const qtag = [_]QTag{
     .f64,
