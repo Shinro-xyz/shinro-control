@@ -3,3 +3,10 @@
 # platforms (Windows core.autocrlf would otherwise flip LF -> CRLF and
 # change the hash for a logically identical config).
 *.toml text eol=lf
+
+# Recount knob. GitHub recomputes the language stats incrementally on every
+# push, carrying a cached per-file map forward; linguist discards that map and
+# re-walks the whole tree whenever this file changes
+# (Repository#compute_stats). Bump the line below to force a full recount —
+# the stats bar had drifted for Zig and Python and needed one.
+# lang-recount: 2026-12-15
