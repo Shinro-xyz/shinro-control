@@ -91,7 +91,8 @@ def lower_zig(
     fold: bool = True,
     reuse: bool = True,
     weight_encoding: str = "f32",
-    compute: str = "f64",
+    compute: str | None = None,
+    workspace: str = "f64",
 ) -> None:
     """Serialize a composed graph into a Zig data table at ``out_path``.
 
@@ -118,6 +119,13 @@ def lower_zig(
     (one slot per node, never freed). The node table is byte-identical either
     way — only ``buf_len`` and ``offsets`` differ — so the two schemes can be
     built and diffed against each other as a differential test.
+
+    ``workspace`` is the element type of the VM's working buffer (and therefore
+    the activation type of every non-island op). ``"f64"`` (default) reproduces
+    the kernel that shipped before the knob existed, byte for byte. A narrow
+    workspace forces ``compute`` to match it — see docs/runtime-narrow-vm.md —
+    because a contraction round-tripping through f64 would pay exactly the
+    conversions the narrow buffer is meant to remove.
     """
     if fold:
         cg = canonicalize(fold_constants(cg))
@@ -150,7 +158,7 @@ def lower_zig(
     # Liveness is computed on the *optimized* graph (after fold + DCE above), so
     # dead nodes hold no slot. ``reuse=False`` keeps the historical cumulative
     # layout for the differential test; the node table is identical either way.
-    live = compute_live_intervals(g)
+    live = compute_live_intervals(g, float_bytes=WORKSPACE_BYTES.get(workspace, 8))
     if reuse:
         offsets, buf_len = allocate_workspace(g, live)
     else:
@@ -193,9 +201,29 @@ def lower_zig(
         state_offsets.append(acc)
         acc += _output_size(g, name)
 
-    if compute not in _COMPUTE_DOMAINS:
+    if compute is not None and compute not in _COMPUTE_DOMAINS:
         raise ValueError(
             f"unknown compute domain {compute!r} — expected one of {', '.join(_COMPUTE_DOMAINS)}"
+        )
+    if workspace not in _WORKSPACE_ELEMS:
+        raise ValueError(
+            f"unknown workspace element {workspace!r} — expected one of "
+            f"{', '.join(_WORKSPACE_ELEMS)} (bf16 is refused: Zig has no bf16 type, so "
+            f"the buffer would be []u16 and every elementwise op would decode; i8 is "
+            f"refused: a per-tick activation scale cannot ride in a comptime type)"
+        )
+    # An absent compute domain follows the workspace: the activation arrives in
+    # the workspace element, so that is what the contraction multiplies in. A
+    # graph with an f64 workspace keeps its own default, which is the shipped
+    # behaviour and byte-identical to it.
+    if compute is None:
+        compute = workspace
+    if workspace != "f64" and compute != workspace:
+        raise ValueError(
+            f"workspace={workspace!r} forces compute={workspace!r} (or an absent "
+            f"compute, which inherits it) — got compute={compute!r}. A contraction "
+            f"that rounds into {compute} and back to {workspace} pays the round-trip "
+            f"the narrow workspace exists to remove"
         )
 
     # --- schema-driven bake: collect per-op tables + encode every node ---
@@ -264,6 +292,13 @@ def lower_zig(
     # The accumulator follows one notch wider, derived in `linalg.Act`.
     lines.append("pub const Compute = enum { f64, f32, f16, bf16, i8 };")
     lines.append(f"pub const act: Compute = .{compute};")
+    lines.append("")
+    # The workspace element: what the VM's buffer holds and what every non-island
+    # arm reads and writes. One value per graph, like `act`, and `f64` is the
+    # shipped kernel. `bf16`/`i8` are absent by design, not by omission — see
+    # WORKSPACE_ELEMS.
+    lines.append("pub const Ws = enum { f64, f32, f16 };")
+    lines.append(f"pub const ws: Ws = .{workspace};")
     lines.append("")
     lines.append("pub const QTag = enum { f64, f32, f16, bf16, q8, q8a, q8x8 };")
     lines.append("")
@@ -381,7 +416,16 @@ def lower_zig(
         f.write("\n".join(lines) + "\n")
 
     manifest = _graph_manifest(
-        cg, buf_len, len(const_blob), len(const_blob_f32), offsets, encodings, input_offsets, live
+        cg,
+        buf_len,
+        len(const_blob),
+        len(const_blob_f32),
+        offsets,
+        encodings,
+        input_offsets,
+        live,
+        workspace=workspace,
+        ws_bytes=WORKSPACE_BYTES[workspace],
     )
     manifest["weight_encoding"] = weight_encoding
     manifest["nodes_quantized"] = len(tags)
@@ -594,6 +638,9 @@ def _graph_manifest(
     encodings: list[tuple[str, int]],
     input_offsets: dict[str, int],
     live: LiveIntervals,
+    *,
+    workspace: str = "f64",
+    ws_bytes: int = 8,
 ) -> dict:
     """Build the deterministic graph manifest for a composed graph.
 
@@ -615,6 +662,13 @@ def _graph_manifest(
         input_offsets: Maps input port name → offset into the packed input
             buffer.
         live: The graph's live intervals, for the workspace lower-bound report.
+        workspace: The workspace element type (``f64`` / ``f32`` / ``f16``), the
+            arithmetic the VM runs. Reported as ``workspace`` and as
+            ``float_type`` so a deployment record names the type it was built for.
+        ws_bytes: Bytes per workspace element. Only the *workspace* figures scale
+            with it — the C-ABI ports are host ``double`` and the baked blobs keep
+            their own element widths, so ``input_bytes``/``const_blob_bytes``
+            etc. are deliberately left on f64.
 
     Returns:
         A JSON-serializable dict (keys sorted for stable output).
@@ -675,9 +729,14 @@ def _graph_manifest(
             clip_blob_len += _size(n.shape)
 
     return {
-        "float_type": "f64",
+        # `float_type` names the arithmetic the artifact runs; with a narrow
+        # workspace that is no longer f64, so it follows the knob. The build
+        # manifest (build.zig) reads the emitted `ws` for the same value.
+        "float_type": workspace,
+        "workspace": workspace,
+        "workspace_element_bytes": ws_bytes,
         "buf_len": buf_len,
-        "buf_bytes": buf_len * _FLOAT_BYTES,
+        "buf_bytes": buf_len * ws_bytes,
         # The allocation audit (issue #35): ``max_live_bytes`` is the widest live
         # cross-section — the provable lower bound for any workspace — and
         # ``buf_bytes / max_live_bytes`` is how far this layout sits above it.
@@ -687,7 +746,7 @@ def _graph_manifest(
         "max_live_len": live.max_live_elements,
         "max_live_bytes": live.max_live_bytes,
         "workspace_reuse_ratio": (
-            round(buf_len * _FLOAT_BYTES / live.max_live_bytes, 6) if live.max_live_bytes else 0.0
+            round(buf_len * ws_bytes / live.max_live_bytes, 6) if live.max_live_bytes else 0.0
         ),
         "const_blob_len": const_blob_len,
         "const_blob_bytes": const_blob_len * _FLOAT_BYTES,
@@ -821,10 +880,24 @@ COMPUTE_DOMAINS = ("f64", "f32", "f16", "bf16", "i8")
 
 WEIGHT_ENCODINGS = ("f64", "f32", "f16", "bf16", "q8", "q8a", "q8x8")
 
+# The element type of the VM's working buffer. `f64` is the default and emits
+# byte-for-byte the kernel that shipped before the knob existed. `bf16` is
+# refused (Zig has no bf16 type, so the buffer would be []u16 and every
+# elementwise op would decode and re-encode per element) and `i8` is refused (a
+# per-tick activation scale cannot ride in a comptime type, which is the design's
+# own limit) — both are named, with their reason, in the refusal. See
+# docs/runtime-narrow-vm.md.
+WORKSPACE_ELEMS = ("f64", "f32", "f16")
+
+#: Bytes per workspace element, for the RAM figures the manifest reports. Only the
+#: workspace scales with this: the C-ABI ports and the baked blobs stay f64.
+WORKSPACE_BYTES = {"f64": 8, "f32": 4, "f16": 2}
+
 # Module-private aliases: the knobs are validated here and by the scenario spec,
 # and two hand-maintained lists would drift silently.
 _COMPUTE_DOMAINS = COMPUTE_DOMAINS
 _WEIGHT_ENCODINGS = WEIGHT_ENCODINGS
+_WORKSPACE_ELEMS = WORKSPACE_ELEMS
 
 # f16 is IEEE binary16: max finite 65504, and the smallest normal is 6.1e-5.
 # Anything outside the finite range is refused rather than allowed to become inf,

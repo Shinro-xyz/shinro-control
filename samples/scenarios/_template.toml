@@ -49,10 +49,17 @@ optimize = "debug"        # "debug" | "release" (release → -Doptimize=ReleaseF
 # oracle_tol = 1e-3             # override the numeric oracle tolerance (QP graphs default 1e-3)
 # weight_encoding = "f16"      # how weights are stored: f64 | f32 (default) | f16 | bf16 | q8 | q8a | q8x8
 # compute = "f64"              # what the contractions multiply in: f64 (default) | f32 | f16 | bf16 | i8
+# workspace = "f64"            # element type of the VM's working buffer: f64 (default) | f32 | f16
 #   A narrowing weight_encoding or compute REQUIRES oracle_tol: oracle B compares the
 #   artifact against the unquantized interpreter, so the drift you accept is stated
 #   rather than inherited. Measured: f16 ~2e-4, bf16 ~2e-3, f32-compute ~2e-7,
 #   q8/q8a ~2e-2, q8x8 ~1e-1. See docs/runtime-quant-codec.md.
+#   A narrow workspace narrows every elementwise op, not just the contractions, so
+#   its drift compounds across the graph and can exceed those figures; it also
+#   forces compute to match it (or to be omitted). See docs/runtime-narrow-vm.md.
+#   Note what each knob buys: weight_encoding shrinks the .so, compute changes only
+#   the contraction interior, and workspace shrinks the .bss buffer (RAM), never the
+#   artifact.
 artifact_name = "libbase"    # REQUIRED — deployed artifact stem: lib/<name>.so
 # out = "build/myrobot/release-aarch64"  # explicit output dir (default: build/<scenario-stem>/<optimize>-<target>)
 
