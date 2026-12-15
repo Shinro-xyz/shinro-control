@@ -440,7 +440,21 @@ pub fn Vm(comptime Ctx: type) type {
                 // and consumers read it in place (node_input_at / the contraction arms).
                 // Skipping them keeps buf_len to the real working set and means no slice
                 // is ever taken at a const node's (unused) offset.
-                if (node.op == .cst or node.op == .cst_f32 or node.op == .cst_f16 or node.op == .cst_bf16 or node.op == .cst_q8) continue;
+                if (node.op == .cst) {
+                    // Materialise a constant that participates in arithmetic into
+                    // its workspace slot, once per tick. At the f64 workspace no
+                    // slot is allocated and this is comptime-absent, so the shipped
+                    // kernel is unchanged.
+                    if (comptime W != f64) {
+                        const slot = g.cst_slot[idx];
+                        if (slot != 0) {
+                            const dst = workspace[slot..][0 .. node.rows * node.cols];
+                            for (0..node.rows * node.cols) |j| dst[j] = @floatCast(g.const_blob[node.aux + j]);
+                        }
+                    }
+                    continue;
+                }
+                if (node.op == .cst_f32 or node.op == .cst_f16 or node.op == .cst_bf16 or node.op == .cst_q8) continue;
                 execNode(idx, inputs, outputs, state_out);
             }
         }
@@ -552,8 +566,16 @@ pub fn Vm(comptime Ctx: type) type {
                 },
                 .inv => {
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.inv(node.rows, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    // An f64 island (D4): the kernel's arithmetic stays f64, so a
+                    // narrow workspace hands it a widened copy. At W == f64 the
+                    // branch is comptime-false and this is the slice itself.
+                    const sf: []align(1) const f64 = if (comptime W == f64) s else stage: {
+                        var tf: [node.rows * node.cols]f64 = undefined;
+                        for (0..node.rows * node.cols) |j| tf[j] = @floatCast(s[j]);
+                        break :stage &tf;
+                    };
+                    const r = la.inv(node.rows, sf);
+                    for (0..node.rows * node.cols) |j| out[j] = @floatCast(r[j]);
                 },
                 .cholesky => {
                     // Square symmetric-PD matrix only: L @ L.T == a. Non-square or
@@ -563,8 +585,14 @@ pub fn Vm(comptime Ctx: type) type {
                             @compileError("cholesky op requires a square 2-D matrix");
                     }
                     const s = node_input(g.nodes[0..], node, &workspace);
-                    const r = la.cholesky(node.rows, s);
-                    for (0..node.rows * node.cols) |j| out[j] = r[j];
+                    // f64 island (D4); see `.inv`.
+                    const sf: []align(1) const f64 = if (comptime W == f64) s else stage: {
+                        var tf: [node.rows * node.cols]f64 = undefined;
+                        for (0..node.rows * node.cols) |j| tf[j] = @floatCast(s[j]);
+                        break :stage &tf;
+                    };
+                    const r = la.cholesky(node.rows, sf);
+                    for (0..node.rows * node.cols) |j| out[j] = @floatCast(r[j]);
                 },
                 .reshape => {
                     const s = node_input(g.nodes[0..], node, &workspace);
@@ -581,7 +609,12 @@ pub fn Vm(comptime Ctx: type) type {
                     const scalar = (node.aux & 1) == 1;
                     for (0..node.rows * node.cols) |j| {
                         const k = if (scalar) base else base + j;
-                        out[j] = std.math.clamp(s[j], g.clip_lo[k], g.clip_hi[k]);
+                        // clip_lo/clip_hi are comptime f64 in the generated tables;
+                        // they are bounds for the workspace element, so they are
+                        // rounded into it here rather than widening every element.
+                        const lo: W = @floatCast(g.clip_lo[k]);
+                        const hi: W = @floatCast(g.clip_hi[k]);
+                        out[j] = std.math.clamp(s[j], lo, hi);
                     }
                 },
                 .where_op => {
@@ -794,7 +827,7 @@ pub fn Vm(comptime Ctx: type) type {
                     // of its source node: `codecAt` turns the baked tag into the
                     // kernel's codec type and `weightsAt` reads the blob that tag
                     // chose. One arm, one kernel per encoding present in the graph.
-                    la.gemmInto(W, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi, &workspace), c, clen);
+                    la.gemmInto(W, out, m, k, n, alpha, beta, rb, codecAt(wi), a, weightsAt(wi), c, clen);
                 },
                 // .conv — convolution: out = conv(x) + bias, one fused node over
                 // conv.Conv2d (im2col → the channel-major contraction), with
@@ -829,7 +862,7 @@ pub fn Vm(comptime Ctx: type) type {
                         f64,
                         codecAt(wi),
                         x,
-                        weightsAt(wi, &workspace),
+                        weightsAt(wi),
                         b,
                         b_n.rows * b_n.cols,
                         conv_scratch[0..C.cols_len],
@@ -882,8 +915,8 @@ pub fn Vm(comptime Ctx: type) type {
                         I,
                         la.Cells(codecAt(wi), codecAt(ri)),
                         x,
-                        weightsAt(wi, &workspace),
-                        weightsAt(ri, &workspace),
+                        weightsAt(wi),
+                        weightsAt(ri),
                         b,
                         h_prev,
                         c_prev,
@@ -913,8 +946,8 @@ pub fn Vm(comptime Ctx: type) type {
                         lbr,
                         la.Cells(codecAt(wi), codecAt(ri)),
                         x,
-                        weightsAt(wi, &workspace),
-                        weightsAt(ri, &workspace),
+                        weightsAt(wi),
+                        weightsAt(ri),
                         b,
                         h_prev,
                     );
@@ -940,8 +973,8 @@ pub fn Vm(comptime Ctx: type) type {
                         I,
                         la.Cells(codecAt(wi), codecAt(ri)),
                         x,
-                        weightsAt(wi, &workspace),
-                        weightsAt(ri, &workspace),
+                        weightsAt(wi),
+                        weightsAt(ri),
                         b,
                         h_prev,
                     );
@@ -1196,10 +1229,23 @@ pub fn Vm(comptime Ctx: type) type {
         /// node the lowering could not bake — which lives in the workspace. Every
         /// other case is a constant by construction: `_weight_tags` only tags
         /// constants, and only when every consumer is one of the five arms below.
-        fn weightsAt(comptime wi: usize, buf: *[g.buf_len]W) []align(1) const la.WElem(codecAt(wi)) {
+        fn weightsAt(comptime wi: usize) []align(1) const la.WElem(codecAt(wi)) {
             const n = g.nodes[wi];
             const len = n.rows * n.cols;
-            if (comptime g.qtag[wi] == .f64) return node_input_at(g.nodes[0..], wi, buf);
+            // Read the blob directly rather than through `node_input_at`: the
+            // element here is the CODEC's (f64 for this tag), not the workspace's,
+            // so routing through the W-typed accessor would mismatch the moment the
+            // workspace narrows. A weight is always a baked constant, so the two
+            // are the same bytes.
+            if (comptime g.qtag[wi] == .f64) {
+                // A weight is baked, never computed: a computed node's slot holds the
+                // workspace element, which is not this codec's `f64` once the
+                // workspace narrows. Refuse that shape by name instead of reading a
+                // slot whose element silently differs from what the codec says.
+                if (comptime n.op != .cst)
+                    @compileError("lower: an f64-encoded weight must be a baked .cst node");
+                return g.const_blob[n.aux..][0..len];
+            }
             if (comptime g.qtag[wi] == .f32) return g.const_blob_f32[n.aux..][0..len];
             if (comptime g.qtag[wi] == .f16) return g.const_blob_f16[n.aux..][0..len];
             if (comptime g.qtag[wi] == .bf16) return g.const_blob_bf16[n.aux..][0..len];
@@ -1212,7 +1258,32 @@ pub fn Vm(comptime Ctx: type) type {
             // workspace (their switch arm is a no-op), so read them in place. This is
             // the additive fast path for policy weights; all other nodes keep the
             // workspace-slot contract unchanged.
-            if (n.op == .cst) return g.const_blob[n.aux..][0 .. n.rows * n.cols];
+            //
+            // The blob is always f64 (`const_blob: []const f64`) while `W` is the
+            // workspace element, so the two agree only when the workspace is f64.
+            // Below it, the value is converted **here**, once per tick per constant,
+            // into a per-node mirror: constants are small (clip bounds, scalars,
+            // elementwise operands) and, more importantly, keeping the blob at its
+            // own width means `weight_encoding` stays independent of `workspace`.
+            // A weight never comes through this path -- it goes through `weightsAt`
+            // and its codec -- so the mirror never doubles a weight-sized blob.
+            if (n.op == .cst) {
+                // A constant that takes part in generic arithmetic owns a workspace
+                // slot (`g.cst_slot`), filled once per tick by `step`; under a narrow
+                // workspace that slot is the only `W`-typed form of it. A contraction
+                // weight never has a slot (it is read through its codec by
+                // `weightsAt`), and at the f64 workspace no constant has one either,
+                // so this reads the blob exactly as it always did.
+                if (g.cst_slot[idx] != 0) return buf.*[g.cst_slot[idx]..][0 .. n.rows * n.cols];
+                // No slot: at the f64 workspace that is every constant, so the blob
+                // is the answer. Under a narrow workspace the emitter allocates a
+                // slot for exactly the constants reachable through this path (those
+                // that are not contraction weights), so a slot-less constant here
+                // would be an emitter bug -- fail loudly rather than hand the caller
+                // f64 bytes typed as W.
+                if (comptime W == f64) return g.const_blob[n.aux..][0 .. n.rows * n.cols];
+                unreachable;
+            }
             // A narrow constant has no honest f64 result here, so it is refused
             // rather than read: the arms that can consume one slice its own blob
             // through `weightsAt`, and falling through would hand back a stale
