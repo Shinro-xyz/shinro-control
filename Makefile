@@ -36,7 +36,7 @@ release-major:
 
 # Preview/regenerate the changelog without cutting a release.
 changelog:
-	git cliff --unreleased --output CHANGELOG.md
+	git cliff --output CHANGELOG.md
 
 _release:
 	@current=$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo "0.0.0"); \

@@ -17,6 +17,27 @@ by hand — adjust `cliff.toml` instead.
 
 ### Added
 
+- one int8 step per output channel, so a loud filter stops erasing the quiet ones
+- make a constant workspace data when the workspace narrows
+- carry the workspace element through the VM, and give it a way to be selected
+- make the workspace element a knob the build can select
+- select a weight encoding and compute domain from a scenario
+- let a contraction compute in a narrow domain, not just read one
+- make affine int8 reachable from the emitter
+- give a recurrent cell two codecs, one per matrix
+- run the contraction interior in integers
+- bake each weight encoding into the graph and read it at comptime
+- make weight storage an encoding the kernels are generic over
+- let the ONNX graph itself be the port contract
+- import a real exported transformer policy end to end
+- map ONNX Attention onto the fused attn op and judge transposes by declared rank
+- import ONNX BatchNormalization as a per-channel affine
+- size the VM workspace by liveness instead of node count
+- add encoder attention as one fused block, out-parameter and all
+- add max and average pooling as one kernel and map ONNX's four pool ops
+- give conv torch's groups semantics and open the op surface to 2-D
+- make conv2d the kernel and conv1d its unit-height case
+- add conv1d as a fused graph op, from ONNX Conv to the Zig VM
 - Sweep rows carry the scenario's tolerance verdict
 - Sweep_scenarios and compare_runs, the search loop
 - Add simulate_scenario, the design-time closed loop
@@ -34,6 +55,13 @@ by hand — adjust `cliff.toml` instead.
 
 ### Changed
 
+- finish the kernel boundary, and prove it at f32 and f16
+- contract in the workspace element instead of round-tripping through f64
+- let the kernels take the workspace element as their arithmetic type
+- move the weight-encoding arithmetic out of the SIMD kernels
+- write elementwise results into the VM's slot instead of returning them
+- write conv activations into the VM's slot instead of returning them
+- write matmul results into the VM's slot instead of returning them
 - Plant_model returns one stable, self-describing shape
 - Split the tool surface into two servers
 - Split server.py into per-domain tool modules
@@ -44,6 +72,13 @@ by hand — adjust `cliff.toml` instead.
 
 ### Documentation
 
+- cite the real-image evidence for per-channel int8
+- record the narrow-workspace decision, and what it does not buy
+- record what issue #35 changed, which commit changed it, and the numbers
+- record the conv1d torch comparison and the samples-vs-groups trap
+- close the code span on the vault pointer
+- keep the migrated memory archive in the platform vault
+- move the engine contracts out of the agent store and into the repo
 - Pin the codegen server's scope boundary
 - Document the two constraints found by the out-of-tree motor test
 - How to use the servers from your own repository
@@ -53,6 +88,15 @@ by hand — adjust `cliff.toml` instead.
 
 ### Fixed
 
+- make a narrow workspace build on every graph, and let a quantized weight live in one
+- let the workspace refusal say why, instead of dying as a KeyError
+- don't take the integer interior when one patch has no channel loop to share it
+- quantize a conv patch once per position, not once per output channel
+- record an image port's extents, and accept a batch-1 axis swap
+- embed the const sidecar without promising an alignment it cannot keep
+- fold ONNX Shape from the declared dims and read string attrs as text
+- resolve Flatten and Reshape splits against the declared shape
+- make the pi-lens rule disable a deny list so it actually applies
 - Accept non-ndarray compute results; test third-party controllers
 - Plant_model defaults control to the operating point, not zero
 - Resolve the built artifact stem after the build; label node counts
@@ -61,8 +105,20 @@ by hand — adjust `cliff.toml` instead.
 - Drop the dead TraceBackend.solve; a traced solve is inv(A) @ b
 - Revive demo_codegen for recurrent-state tracing
 
+### Other
+
+- Point the Python interpreter at ~/.venvs instead of pyenv, and drop the now-inert PYENV_VERSION env
+- Add LICENSE file
+
 ### Testing
 
+- sweep the workspace element and the codecs, and pin them at the graph level
+- correct the fidelity docstrings' claim that the gates are blind to quantization
+- pin the quantization surface with 90 encoder, emission and fidelity tests
+- cover the graph image port's extents and the batch-1 axis swap
+- pin the imported-op surface with 31 tests
+- land the pooling coverage and fix the declaration reader the review found
+- cover conv1d across the .so oracle, the shape matrix and the importer
 - Pin the dispatcher's kwargs against each controller's compute signature
 
 ## [0.3.0] - 2026-10-06
@@ -498,6 +554,18 @@ by hand — adjust `cliff.toml` instead.
 - Remove empty lines and trailing whitespace in holonomic robot matrix calculation
 - Remove trailing newline in lqr.py
 - Replace @ operator for matrix multiplication and fix osqp solver constraints
+
+### Other
+
+- SMC added, updated test flow, e2e integration tests for all components (#8)
+- Feat/nonlinear systems (#7)
+- Added 3.13,3.13,3.14 test
+- Added LTI systems analyzer tool
+- Merge pull request #2 from Shinro-xyz/docs/normalize-readme
+- Normalize and slim README: de-LeKiwi-centrify, fix YAML/TOML drift, point to shinro-docs
+- Update config from yaml to toml
+- Update README.md
+- Initial commit
 
 ### Style
 

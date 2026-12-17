@@ -70,14 +70,15 @@ Release with auto-generated notes.
 commit history. To keep it useful, commits must follow
 [Conventional Commits](https://www.conventionalcommits.org/):
 
-- `feat: ...` → **Added**
-- `fix: ...` → **Fixed**
+- `feat: ...` / `(feat): ...` → **Added**
+- `fix: ...` / `(fix): ...` → **Fixed**
 - `perf: ...`, `refactor: ...` → **Changed**
 - `docs:`, `test:`, `build:`, `ci:`, `style:` → grouped separately
 - `chore: ...` → skipped
 
-Non-conforming commits land under **Other** (or are dropped). `chore: release
-vX.Y.Z` commits are skipped automatically.
+Scope-prefixed forms (`feat(mcp): ...`) work the same way. Non-conforming
+commits land under **Other**. `chore: release vX.Y.Z` commits are skipped
+automatically.
 
 Semantic versioning:
 
@@ -100,7 +101,7 @@ git push origin vX.Y.Z
 Preview the changelog without cutting a release:
 
 ```bash
-make changelog   # git cliff --unreleased --output CHANGELOG.md
+make changelog   # git cliff --output CHANGELOG.md
 ```
 
 Development builds between tags are auto-numbered (`0.1.2.devN+g<sha>`).
